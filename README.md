@@ -11,7 +11,11 @@ Działa na telefonie i komputerze. Otwórz `index.html` albo stronę GitHub Page
 ## Co jest w środku
 - Stopa z warstw (sub, punch, klik, druga cienka stopa) i model obwodu 808 (bridged-T jako filtr rezonansowy)
 - Werbel 808 (dwa rezonatory), klaps, hi-hat 808 (6 oscylatorów prostokątnych)
-- Bas z trzech warstw: czysty sub (sinus / obwód 808), środek (filtr 24 dB, lampa, dryf), góra; limit do C4
+- Cztery silniki basu (limit do C4):
+  - **Uniwersalny** — czysty sub (sinus / obwód 808), środek (filtr 24 dB, lampa, dryf), góra
+  - **CRIM3S: groovebox** — piła + kwadrat z modulacją kołową, filtr 24 dB, fuzz, lo-fi, szum ataku
+  - **Crystal Castles: SID + kostka** — impuls z PWM, krok 8-bit, filtr 12 dB, DS-1, skok oktawy 1/32
+  - **Lady Gaga: studio pop** — dwie piły + sinusowy sub, filtr śledzący wysokość, lampa, kontrolowany dół
 - Tor każdego kanału: przester, clip, EQ, wysyłki (NY, pogłos, delay); szyny bębnów i basu; master
 - Emulacje maszyn: MPC60 (12 bit, 40 kHz), SP-1200 (12 bit, 26 kHz), taśma
 - Własne sample (WAV/MP3), wykrywanie wysokości 808
