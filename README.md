@@ -21,6 +21,9 @@ Działa na telefonie i komputerze. Otwórz `index.html` albo stronę GitHub Page
 - Własne sample (WAV/MP3), wykrywanie wysokości 808
 - Analizator na żywo porównujący widmo z pomiarami utworów (AcousticBrainz)
 - Tryb oszczędny 32 kHz na telefony
+- Tryb uproszczony: suwaki schowane, otwierane dotknięciem
+- Własne progresje akordów (nazwy akordów lub stopnie, paleta akordów, zapis na liście)
+- 20 rytmów basu i generator wariacji
 
 ## Narzędzia analizy (`narzedzia/`)
 Renderowanie offline w Chrome (Playwright) i pomiar widma tą samą metodą co AcousticBrainz (27 pasm Bark, ramki 2048).
