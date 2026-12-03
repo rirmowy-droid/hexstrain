@@ -272,6 +272,8 @@ const BP0={
  halfdrag:mkB('Half-time przeciągany','R.......5...3...','........x...x...','x...............'),
  push:mkB('Wypychany przed taktem','R.......R.....RR',E,'x.............x.'),
  walk:mkB('Kroczący (R–3–5–O)','R...3...5...O...',E,'x...............'),
+ afterk:mkB('Po stopie (szesnastka za stopą)','.R...R...R...R..',E,'.x...x...x...x..'),
+ trip3:mkB('Pętla 3-3-3 (trap/witch)','..R..R..R..O..R.',E,'..x.....x.....x.'),
  minimal:mkB('Minimal (jedna nuta)','R...............',E,'x...............')
 };
 let DP=JSON.parse(JSON.stringify(DP0)),BP=JSON.parse(JSON.stringify(BP0));
@@ -281,38 +283,38 @@ const S={simple:1,cprogs:[],bcrim:{saw:.8,sq:.6,det:12,oct2:0,ring:.25,cut:1200,
  s:{model:'synth',smode:'synth',slvl:1,spitch:0,slen:1,tune:190,bdec:.12,noise:.8,nf:2800,ndec:.16,clap:.35,dtype:'tanh',drive:.2,clip:.1,low:-3,mid:2,high:4,ny:.5,rev:.3,dly:0,vol:.85},
  c:{smode:'synth',slvl:1,spitch:0,slen:1,spread:.011,dec:.18,tone:1150,dtype:'tanh',drive:.1,clip:0,low:-6,mid:6,high:0,ny:.3,rev:.35,dly:.1,vol:.7},
  h:{smode:'synth',slvl:1,spitch:0,slen:1,metal:.6,tone:1,hp:7000,cdec:.045,odec:.3,dtype:'tanh',drive:0,clip:0,low:-12,mid:0,high:5,ny:0,rev:.1,dly:.15,vol:.85},
- b:{eng:'classic',char:'tape',charamt:.4,hi:55,tone:2200,smode:'synth',slvl:1,sroot:55,sdrive:.2,filt:'24',fdrive:.5,drift:4,mov:.12,acc:.5,bhum:1,on:1,lo:46,sub:.8,swave:'sine',suboct:0,slp:110,pmul:1.5,ptime:.05,mid:.6,mwave:'saw',mvoices:2,mdet:14,moct:0,cut:900,res:4,fenv:.5,fdec:.25,mhp:70,mdtype:'tube',mdrive:.5,top:.15,twave:'square',toct:1,thp:900,tdtype:'fold',tdrive:.4,twidth:.6,a:.003,d:.6,s:.8,r:.15,glide:.07,gate:.9,sc:.5,screl:.18,comp:.35,clip:.1,vol:.85},
+ b:{eng:'classic',scsub:.3,char:'tape',charamt:.4,hi:55,tone:2200,smode:'synth',slvl:1,sroot:55,sdrive:.2,filt:'24',fdrive:.5,drift:4,mov:.12,acc:.5,bhum:1,on:1,lo:46,sub:.8,swave:'sine',suboct:0,slp:110,pmul:1.5,ptime:.05,mid:.6,mwave:'saw',mvoices:2,mdet:14,moct:0,cut:900,res:4,fenv:.5,fdec:.25,mhp:70,mdtype:'tube',mdrive:.5,top:.15,twave:'square',toct:1,thp:900,tdtype:'fold',tdrive:.4,twidth:.6,a:.003,d:.6,s:.8,r:.15,glide:.07,gate:.9,sc:.5,screl:.18,comp:.35,clip:.1,vol:.85},
  db:{mach:'custom',crush:.15,bits:12,down:2,stype:'tanh',sat:.25,glue:.35,clip:.1,vol:.85,mlp:20000},
  fx:{rtype:'dark',rsize:3,rtone:4000,dtime:3,dfb:.3,dtone:3000},
  m:{char:'clean',charamt:.3,low:.15,glue:.25,clip:.1,ceil:-1,vol:.9}
 };
 const DEF=JSON.parse(JSON.stringify(S));
 const PRE={
- witch:{n:'Witch 808 (SALEM)',bpm:140,dpat:'witch',bpat:'witch',bpc:2,prog:'i bVI',
+ witch:{n:'Witch 808 (SALEM)',bpm:120,dpat:'witch',bpat:'witch',bpc:2,prog:'i bVI',
   k:{model:'808',acc:.35,tune:59,snap:1,pmul:3,ptime:.07,sub:1,sdec:.9,body:.55,pf:115,bdec:.07,click:.3,cf:2800,dtype:'tanh',drive:.3,clip:.15,low:1,mid:2,high:1,ny:.35},
   s:{model:'808',tune:238,bdec:.2,noise:.75,nf:3200,ndec:.2,clap:.4,drive:.2,clip:.1,mid:2,high:3,rev:.5,ny:.45},c:{dec:.25,mid:5,rev:.55},h:{metal:.7,cdec:.04,odec:.25,high:5,rev:.15,dly:.1,vol:.85},
   db:{mach:'tape',crush:0,bits:16,down:1,sat:.35,stype:'tanh',glue:.3,clip:.1,mlp:13000},
   b:{char:'tape',charamt:0.5,fdrive:.6,tone:1800,lo:46,sub:0.5,swave:'808',drift:3,mov:.1,filt:'24',slp:110,pmul:1.5,ptime:.05,mid:0.8,mwave:'saw',mvoices:1,mdet:0,cut:1000,res:2,fenv:.3,fdec:.4,mhp:70,mdtype:'tube',mdrive:0.4,top:0.12,twave:'square',toct:1,thp:900,tdtype:'pedal',tdrive:.4,a:.003,d:1.2,s:.75,r:.25,glide:.09,gate:1,sc:.15,comp:.3,clip:.1},
   fx:{rsize:6,rtone:2500,dtime:4,dfb:.4,dtone:2000},m:{low:.2,glue:.25,clip:.1}},
- mpc:{n:'MPC crunch (Crystal Castles)',bpm:132,dpat:'mpc16',bpat:'pulse',bpc:1,prog:'i bVI bIII bVII',
+ mpc:{n:'MPC crunch (Crystal Castles)',bpm:120,dpat:'mpc16',bpat:'pulse',bpc:1,prog:'i bVI bIII bVII',
   k:{tune:64,snap:1,pmul:5,ptime:.04,sub:.85,sdec:.3,body:.85,pf:140,bdec:.06,click:.7,cf:3200,dtype:'pedal',drive:.35,clip:.2,low:0,mid:3,high:4,ny:.45},
   s:{tune:210,bdec:.09,noise:.9,nf:2200,ndec:.13,clap:.2,dtype:'pedal',drive:.35,clip:.15,mid:3,high:4,rev:.2,ny:.5},c:{dec:.15,mid:5,rev:.25},h:{metal:.4,cdec:.035,odec:.2,high:4,rev:.05,dly:0,vol:.7},
   db:{mach:'mpc60',crush:1,bits:12,down:1.1,sat:.15,stype:'tanh',glue:.35,clip:.15,mlp:15000},
   b:{char:'tape',charamt:.3,fdrive:0.5,tone:3000,lo:46,sub:0.7,swave:'sine',filt:'12',drift:3,mov:.08,acc:.6,slp:100,pmul:1,mid:0.8,mwave:'pulse',mvoices:1,mdet:0,cut:700,res:6,fenv:.5,fdec:.15,mhp:75,mdtype:'pedal',mdrive:0.4,top:0.25,twave:'square',toct:1,thp:1000,tdtype:'pedal',tdrive:.5,a:.002,d:.15,s:.7,r:.06,glide:0,gate:.75,sc:.4,screl:.14,comp:.35,clip:.15},
   fx:{rsize:2.5,rtone:4500,dtime:3,dfb:.3,dtone:3000},m:{low:.1,glue:.3,clip:.15}},
- pop:{n:'Klubowy pop (Gaga / RedOne)',bpm:122,dpat:'four',bpat:'eighth',bpc:1,prog:'i bVI bIII bVII',
+ pop:{n:'Klubowy pop (Gaga / RedOne)',bpm:119,dpat:'four',bpat:'eighth',bpc:1,prog:'i bVI bIII bVII',
   k:{vol:1.1,tune:62,snap:1,pmul:5,ptime:.045,sub:.85,sdec:.32,body:1,pf:120,bdec:.06,click:.6,cf:4000,dtype:'tanh',drive:.2,clip:.15,low:0,mid:4,high:4,ny:.45},
   s:{tune:200,bdec:.1,noise:.8,nf:2600,ndec:.14,clap:.5,drive:.15,clip:.1,mid:2,high:5,rev:.3,ny:.6},c:{dec:.18,mid:10,high:-3,rev:.35,dly:.1,vol:.75},h:{metal:.55,cdec:.045,odec:.3,high:5,rev:.05,dly:.3,vol:.75},
   db:{mach:'clean',crush:0,sat:.15,stype:'tanh',glue:.35,clip:.1},
   b:{char:'alesis',charamt:0.35,tone:2200,lo:46,sub:0.5,swave:'sine',filt:'24',fdrive:.6,drift:3,mov:.05,acc:.6,slp:110,pmul:1,mid:0.8,mwave:'saw',mvoices:2,mdet:10,moct:0,cut:600,res:4,fenv:.55,fdec:.2,mhp:70,mdtype:'tube',mdrive:0.4,top:0.15,twave:'saw',toct:1,thp:1200,tdtype:'tanh',tdrive:.3,twidth:.7,a:.003,d:.25,s:.6,r:.08,glide:0,gate:.8,sc:.2,screl:.2,comp:.35,clip:.1},
   fx:{rsize:2.8,rtone:6000,dtime:2,dfb:.25,dtone:5000},m:{low:.1,glue:.6,clip:.1}},
- reese:{n:'Ciężki reese',bpm:140,dpat:'half',bpat:'reese',bpc:2,prog:'i bII',
+ reese:{n:'Ciężki reese',bpm:120,dpat:'half',bpat:'reese',bpc:2,prog:'i bII',
   k:{tune:63,snap:1,pmul:4,ptime:.06,sub:1,sdec:.45,body:.75,pf:125,click:.5,drive:.3,clip:.15,low:0,mid:3,high:3,ny:.45},
   s:{tune:185,noise:.8,nf:2800,ndec:.18,clap:.45,dtype:'pedal',drive:.25,clip:.1,rev:.4,ny:.55},c:{dec:.22,mid:5,rev:.5},h:{metal:.6,rev:.1,dly:.1,vol:.7},
   db:{crush:.15,bits:12,down:2,sat:.3,stype:'tanh',glue:.35,clip:.1},
   b:{char:'tape',charamt:0.35,tone:2000,lo:46,sub:0.55,swave:'sine',filt:'24',fdrive:0.25,drift:8,mov:.35,acc:.3,slp:95,pmul:1,mid:0.75,mwave:'saw',mvoices:4,mdet:28,cut:900,res:3,fenv:.25,fdec:.6,mhp:85,mdtype:'tanh',mdrive:0.55,top:0.2,twave:'saw',toct:1,thp:900,tdtype:'fold',tdrive:.45,twidth:.9,a:.01,d:.8,s:.9,r:.3,glide:.12,gate:1,sc:.5,screl:.25,comp:.4,clip:.1},
   fx:{rsize:4,rtone:3500,dtime:3,dfb:.35,dtone:2500},m:{low:.15,glue:.3,clip:.1}},
- brud:{n:'Brud totalny',bpm:136,dpat:'witch',bpat:'kick808',bpc:2,prog:'i bVI',
+ brud:{n:'Brud totalny',bpm:120,dpat:'witch',bpat:'kick808',bpc:2,prog:'i bVI',
   k:{tune:63,snap:1,pmul:5,sub:1,sdec:.45,body:.85,click:.6,dtype:'pedal',drive:.5,clip:.2,low:0,mid:3,high:3,ny:.5},
   s:{noise:.9,clap:.5,dtype:'pedal',drive:.5,clip:.25,rev:.4,ny:.6},c:{mid:6,drive:.3,rev:.4},h:{metal:.7,drive:.3,vol:.7},
   db:{mach:'sp1200',crush:1,bits:12,down:1.69,sat:.45,stype:'pedal',glue:.4,clip:.15,mlp:20000},
@@ -331,7 +333,7 @@ const MODES={
  gaga:{n:'Lady Gaga',art:'Lady Gaga',sub:'studio: warstwy, kompresja równoległa, SSL na masterze',
   info:['The Fame (2008), „Just Dance”: produkcja RedOne, miks Robert Orton. Według Sound On Sound: Pro Tools, dwie stopy (druga cienka na 1 i 3 przez Distressor), werbel z równoległą twardą kompresją, klaps +12 dB przy 3,2 kHz i obcięty od 8 kHz, hi-hat z delayem ósemkowym, równoległa kompresja bębnów, na masterze kompresor SSL i limiter L2.','Chromatica (2020): BloodPop, miks Tom Norris i Benjamin Rice. Rice opierał się głównie na kompresorze SSL G na masterze i wpychał w niego stopę, jak na płytach francuskiego touchu. Używał też taniego Alesis 3630.','W instrumencie: czyste bębny bez lo-fi, pogłos płyta (The Fame) albo sala (Chromatica), czysty master. W Chromatice pompuje Klej na masterze, a nie sidechain.'],
   base:{b:{eng:'gaga',a:.003,d:.25,s:.65,r:.08},fx:{rtype:'plate',rsize:2.2,rtone:7000},m:{char:'clean',clip:0},htime:1.5,hvel:.06,hpitch:0,db:{mach:'clean',crush:0}},
-  vars:[['pop','The Fame (RedOne, 2008)',{k:{k2:.7,k2f:130},h:{dly:.3},fx:{dtime:2},b:{char:'clean',sc:.5},c:{mid:10,high:-6},s:{ny:.8},db:{glue:.4},m:{glue:.45}}],['pop','Chromatica (2020)',{bgaga:{saw2:.5},bpm:122,k:{vol:1.15,k2:0},b:{sc:0,char:'alesis',charamt:.5},m:{glue:.75},db:{glue:.5},fx:{rtype:'hall',rsize:3}}]]}
+  vars:[['pop','The Fame (RedOne, 2008)',{k:{k2:.7,k2f:130},h:{dly:.3},fx:{dtime:2},b:{char:'clean',sc:.5},c:{mid:10,high:-6},s:{ny:.8},db:{glue:.4},m:{glue:.45}}],['pop','Chromatica (2020)',{bgaga:{saw2:.5},bpm:120,k:{vol:1.15,k2:0},b:{sc:0,char:'alesis',charamt:.5},m:{glue:.75},db:{glue:.5},fx:{rtype:'hall',rsize:3}}]]}
 };
 const merge=(d,s)=>{for(const k in s){if(k==='n')continue;if(s[k]&&typeof s[k]==='object'&&!Array.isArray(s[k])&&d[k])Object.assign(d[k],s[k]);else d[k]=s[k]}};
 const loadPreset=id=>{const keep={ui:S.ui,mute:S.mute,key:S.key,simple:S.simple,cprogs:S.cprogs,eco:S.eco};merge(S,JSON.parse(JSON.stringify(DEF)));merge(S,PRE[id]);Object.assign(S,keep)};
@@ -355,7 +357,7 @@ const BASS=[
  ['Środek (charakter)',[['mid','Głośność środka',0,1.2,.01,'%'],['mwave','Fala','sel',WV],['mvoices','Głosy (reese)',1,4,1],['mdet','Rozstrojenie',0,50,1,'c'],['moct','Oktawa','sel',[['0','Jak nuta'],['1','Oktawę wyżej']]],['cut','Filtr',150,6000,1,'Hz'],['res','Rezonans',0,18,.1],['fenv','Obwiednia filtra',0,1,.01,'%'],['fdec','Zamykanie filtra',.03,1.5,.01,'s'],['mhp','Odcięcie dołu przed przesterem',40,300,1,'Hz'],['mdtype','Typ przesteru','sel',DT],['mdrive','Przester (równoległy)',0,1,.01,'%'],['filt','Typ filtra','sel',[['24','24 dB drabinka (Moog)'],['12','12 dB (miękki)']]],['fdrive','Przester przed filtrem',0,1,.01,'%'],['drift','Dryf oscylatorów (analog)',0,15,.5,'c'],['mov','Ruch filtra',0,1,.01,'%']]],
  ['Góra (ziarno)',[['top','Głośność góry',0,1,.01,'%'],['twave','Fala','sel',WV],['toct','Oktawa','sel',[['1','+1'],['2','+2']]],['thp','Odcięcie dołu',300,3000,10,'Hz'],['tdtype','Typ przesteru','sel',DT],['tdrive','Przester',0,1,.01,'%'],['twidth','Szerokość stereo',0,1,.01,'%']]],
  ['Rejestr, obwiednia i slide',[['lo','Najniższa nuta basu',35,100,1,'Hz'],['hi','Najwyższa nuta basu (limit dla wszystkich warstw)','sel',[['48','C3 (131 Hz)'],['55','G3 (196 Hz)'],['60','C4 (262 Hz)']]],['a','Atak',.001,.2,.001,'s'],['d','Zanik',.05,2,.01,'s'],['s','Podtrzymanie',0,1,.01,'%'],['r','Wybrzmienie',.02,1,.01,'s'],['gate','Długość nut',.2,1,.01,'%'],['glide','Czas slajdu',0,.3,.005,'s'],['acc','Akcent: głośność i filtr',0,1,.01,'%'],['bhum','Humanizacja basu','sel',[['1','Włączona'],['0','Wyłączona']]]]],
- ['Tor basu',[['char','Charakter toru','sel',[['clean','Czysty'],['tape','Taśma (jak „III” Crystal Castles)'],['alesis','Tani kompresor Alesis 3630 (Gaga, „Chromatica”)']]],['charamt','Ilość charakteru',0,1,.01,'%'],['tone','Barwa (obcięcie góry, 24 dB)',800,12000,10,'Hz'],['sc','Sidechain od stopy',0,1,.01,'%'],['screl','Powrót sidechainu',.05,.5,.01,'s'],['comp','Kompresja',0,1,.01,'%'],['clip','Clip',0,1,.01,'%'],['vol','Głośność',0,1.2,.01,'%']]]
+ ['Tor basu',[['char','Charakter toru','sel',[['clean','Czysty'],['tape','Taśma (jak „III” Crystal Castles)'],['alesis','Tani kompresor Alesis 3630 (Gaga, „Chromatica”)']]],['charamt','Ilość charakteru',0,1,.01,'%'],['tone','Barwa (obcięcie góry, 24 dB)',800,12000,10,'Hz'],['sc','Sidechain od stopy',0,1,.01,'%'],['screl','Powrót sidechainu',.05,.5,.01,'s'],['scsub','Sidechain samego subu (dodatkowo)',0,1,.01,'%'],['comp','Kompresja',0,1,.01,'%'],['clip','Clip',0,1,.01,'%'],['vol','Głośność',0,1.2,.01,'%']]]
 ];
 const MIX=[
  ['Szyna bębnów','db',[['mach','Maszyna','sel',[['clean','Czysto'],['mpc60','Akai MPC60 (12 bit, 40 kHz)'],['sp1200','E-mu SP-1200 (12 bit, 26 kHz)'],['tape','Taśma'],['custom','Własne ustawienia']]],['crush','Crunch (jak MPC)',0,1,.01,'%'],['bits','Bity',4,16,.5],['down','Redukcja próbkowania',1,12,.01,'x'],['stype','Typ saturacji','sel',DT],['sat','Saturacja (równoległa)',0,1,.01,'%'],['glue','Klej (kompresor)',0,1,.01,'%'],['clip','Clip',0,1,.01,'%'],['vol','Głośność bębnów',0,1.2,.01,'%']]],
@@ -421,10 +423,10 @@ async function build(){
  DB.mlp=BQ('lowpass',20000,.6);DB.in.connect(DB.cr.inp);DB.cr.out.connect(DB.mlp).connect(DB.par.inp);DB.par.out.connect(DB.glue).connect(DB.mk).connect(DB.clip.inp);DB.ny.connect(DB.nyC).connect(DB.nyMk).connect(DB.clip.inp);DB.clip.out.connect(DB.vol).connect(masterIn);
  ['k','s','c','h'].forEach(i=>ST[i]=makeStrip(i));
  // bass bus
- BB.sc=G();BB.comp=CMP();BB.comp.attack.value=.005;BB.comp.release.value=.12;BB.mk=G();BB.clip=makeClip();BB.vol=G();BB.lp1=BQ('lowpass',3200,.541);BB.lp2=BQ('lowpass',3200,1.307);BB.chSat=WS();BB.chSat.oversample='2x';BB.chPost=G();BB.bump=BQ('peaking',85,1.1);BB.wow=ctx.createDelay(.05);BB.wow.delayTime.value=.004;{const wl=ctx.createOscillator();wl.frequency.value=.55;BB.wowG=G(0);wl.connect(BB.wowG).connect(BB.wow.delayTime);wl.start()}
- BB.sc.connect(BB.comp).connect(BB.mk).connect(BB.clip.inp);BB.clip.out.connect(BB.chSat).connect(BB.chPost).connect(BB.bump).connect(BB.wow).connect(BB.lp1).connect(BB.lp2).connect(BB.vol).connect(masterIn);
+ BB.sc=G();BB.subSc=G();BB.subSc.connect(BB.sc);BB.comp=CMP();BB.comp.attack.value=.005;BB.comp.release.value=.12;BB.mk=G();BB.clip=makeClip();BB.vol=G();BB.lp1=BQ('lowpass',3200,.541);BB.lp2=BQ('lowpass',3200,1.307);BB.chSat=WS();BB.chSat.oversample='2x';BB.chPost=G();BB.bump=BQ('peaking',85,1.1);BB.wow=ctx.createDelay(.05);BB.wow.delayTime.value=.004;{const wl=ctx.createOscillator();wl.frequency.value=.55;BB.wowG=G(0);wl.connect(BB.wowG).connect(BB.wow.delayTime);wl.start()}
+ BB.sc.connect(BB.comp).connect(BB.mk).connect(BB.clip.inp);BB.clip.out.connect(BB.chSat).connect(BB.chPost).connect(BB.bump).connect(BB.wow).connect(BB.lp1).connect(BB.lp2).connect(BB.vol);{const sp=ctx.createChannelSplitter(2),mg=ctx.createChannelMerger(2),m=G(.5),sd=G(.5),sn=G(-.5),h1=BQ('highpass',150,.541),h2=BQ('highpass',150,1.307),sp2=G(1),sm2=G(-1);BB.vol.connect(sp);sp.connect(m,0);sp.connect(m,1);sp.connect(sd,0);sp.connect(sn,1);sd.connect(h1);sn.connect(h1);h1.connect(h2);h2.connect(sp2);h2.connect(sm2);m.connect(mg,0,0);m.connect(mg,0,1);sp2.connect(mg,0,0);sm2.connect(mg,0,1);mg.connect(masterIn);BB.monoLow=mg}
  // bass mono synth (oscillators run continuously, envelopes gate them)
- BS.sub=ctx.createOscillator();BS.subEnv=G(0);BS.subLP=BQ('lowpass',110,.7);BS.subLvl=G();BS.sub.connect(BS.subEnv).connect(BS.subLP).connect(BS.subLvl).connect(BB.sc);BS.sub.start();
+ BS.sub=ctx.createOscillator();BS.subEnv=G(0);BS.subLP=BQ('lowpass',110,.7);BS.subLvl=G();BS.sub.connect(BS.subEnv).connect(BS.subLP).connect(BS.subLvl).connect(BB.subSc);BS.sub.start();
  BS.mids=[];BS.midSum=G();for(let i=0;i<4;i++){const o=ctx.createOscillator(),g=G(0);o.connect(g).connect(BS.midSum);o.start();BS.mids.push({o,g})}
  BS.mDrv=WS();BS.mDrvP=G();BS.mF=BQ('lowpass',900);BS.mF2=BQ('lowpass',20000,.707);BS.midEnv=G(0);BS.mHP=BQ('highpass',110,.7);BS.mPar=makePar();BS.midLvl=G();BS.midSum.connect(BS.mDrv).connect(BS.mDrvP).connect(BS.mF).connect(BS.mF2).connect(BS.midEnv).connect(BS.mHP).connect(BS.mPar.inp);BS.mPar.out.connect(BS.midLvl).connect(BB.sc);
  {const l1=ctx.createOscillator(),l2=ctx.createOscillator();l1.frequency.value=.31;l2.frequency.value=.17;BS.movG=G(0);l1.connect(BS.movG);l2.connect(BS.movG);l1.start();l2.start();BS.movG.connect(BS.mF.detune);BS.movG.connect(BS.mF2.detune);const d1=ctx.createOscillator();d1.frequency.value=.19;BS.driftG=G(0);d1.connect(BS.driftG);d1.start();BS.mids.forEach(m=>BS.driftG.connect(m.o.detune));BS.s808=G();BS.s808.connect(BS.subLP)}
@@ -461,7 +463,7 @@ const applyAll=()=>['k','s','c','h','db','b','fx','m'].forEach(p=>apply(p));
 /* ---------- DRUMS ---------- */
 const snapTune=f=>{const pcs=[0,2,3,5,7,8,10].map(x=>(S.key+x)%12);let best=f,bd=1e9;for(let m=24;m<48;m++){if(!pcs.includes(m%12))continue;const fr=mtof(m),d=Math.abs(Math.log(fr/f));if(d<bd){bd=d;best=fr}}return best};
 const OSC=t=>{const o=ctx.createOscillator();o.type=t;return regS(o)};
-function duck(t){const a=S.b.sc;if(a<=0||S.mute.k)return;const g=BB.sc.gain;g.cancelScheduledValues(t);g.setValueAtTime(1,t);g.linearRampToValueAtTime(1-a*.95,t+.006);g.setTargetAtTime(1,t+.01,S.b.screl/3)}
+function duck(t){if(S.mute.k)return;const a=S.b.sc,r=S.b.screl/3;if(a>0){const g=BB.sc.gain;g.cancelScheduledValues(t);g.setValueAtTime(1,t);g.linearRampToValueAtTime(1-a*.95,t+.006);g.setTargetAtTime(1,t+.01,r)}const z=S.b.scsub??.3;if(z>0){const g=BB.subSc.gain;g.cancelScheduledValues(t);g.setValueAtTime(1,t);g.linearRampToValueAtTime(1-z*.9,t+.006);g.setTargetAtTime(1,t+.01,r*1.15)}}
 let IMP=null;const impulse=()=>{if(!IMP){IMP=ctx.createBuffer(1,ctx.sampleRate*4,ctx.sampleRate);IMP.getChannelData(0)[0]=1}return IMP};
 function ping(t,f,tau,amp,dest,drop){const src=BSRC();src.buffer=impulse();const g=G(amp*tau/2*ctx.sampleRate),bp=BQ('bandpass',f,Math.PI*f*tau);if(drop){bp.frequency.setValueAtTime(f*(1+drop),t);bp.frequency.exponentialRampToValueAtTime(f*(1-drop*.5),t+tau*3)}src.connect(g).connect(bp).connect(dest);src.start(t);src.stop(t+Math.min(4,tau*7+.05))}
 let hp=0;const hz=c=>Math.pow(2,c/1200);
@@ -497,7 +499,7 @@ const mkEnv=(gp,t,pk,len,B,slide)=>{gp.cancelScheduledValues(t);if(slide)gp.setT
 const glideF=(param,tf,t,slide,gl)=>{param.cancelScheduledValues(t);if(slide&&param._last){param.setValueAtTime(param._last,t);param.exponentialRampToValueAtTime(tf,t+gl)}else param.setValueAtTime(tf,t);param._last=tf};
 const filtEnv=(fp,t,base,pk,dec,slide)=>{fp.cancelScheduledValues(t);if(slide)fp.setTargetAtTime(base,t,.05);else{fp.setTargetAtTime(pk,t,.002);fp.setTargetAtTime(base,t+.008,dec/3)}};
 const TT=(p,v)=>p.setTargetAtTime(v,ctx.currentTime,.02);
-function subBlock(E){const sub=ctx.createOscillator();sub.type='sine';E.sEnv=G(0);const sLP=BQ('lowpass',130,.7);E.sG=G();sub.connect(E.sEnv).connect(sLP).connect(E.sG).connect(BB.sc);sub.start();E.sub=sub;E.nodes.push(sub)}
+function subBlock(E){const sub=ctx.createOscillator();sub.type='sine';E.sEnv=G(0);const sLP=BQ('lowpass',130,.7);E.sG=G();sub.connect(E.sEnv).connect(sLP).connect(E.sG).connect(BB.subSc);sub.start();E.sub=sub;E.nodes.push(sub)}
 const subF=f=>f>70?f/2:f;
 // CRIM3S: groovebox VA (microKORG / Electribe): saw + square, ring mod, 24 dB, fuzz, lo-fi, noise texture
 ENG.crim={build(){const E=this;E.nodes=[];const o1=ctx.createOscillator(),o2=ctx.createOscillator();o1.type='sawtooth';o2.type='square';
@@ -579,7 +581,7 @@ const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 function renderInst(){const i=S.ui.inst;$('#instSeg').innerHTML=Object.keys(INST).map(k=>`<button data-inst="${k}" class="${k===i?'on':''}">${INST[k].n}</button>`).join('');$('#instCtl').innerHTML=box('Sampel (własny plik) · '+INST[i].n,`<div class="cols">${INST[i].S.map(([sl,l])=>smpRow(sl,l)).join('')}${SM.map(d=>ctl(i,d)).join('')}</div>`)+INST[i].L.map(([t,d])=>panel(t+' · '+INST[i].n,i,d)).join('')+panel('Tor kanału: przester, clip, EQ, wysyłki · '+INST[i].n,i,strip(i))}
 const QK={crim:['bcrim','fuzz','cut'],cc:['bcc','ds1','cut'],gaga:['bgaga','sat','cut'],classic:['b','mdrive','cut']};
 function quickHTML(){const e=S.b.eng||'classic',[p,dk,fk]=QK[e]||QK.classic,D=(pp,k,l)=>{const d=[...DEFS[pp+'.'+k]];d[1]=l;return d};
- return`<div class="panel quick"><h4>Szybkie: przester, filtr, sidechain</h4><div class="cols">${ctl(p,D(p,dk,'Przester basu'),'q')}${ctl(p,D(p,fk,'Filtr basu (jasność)'),'q')}${ctl('b',D('b','sc','Sidechain stopa → bas (siła)'),'q')}${ctl('b',D('b','screl','Sidechain: powrót'),'q')}</div><p class="muted">Przester i filtr działają na aktywny silnik basu. Sidechain ścisza bas przy każdym uderzeniu stopy.</p></div>`}
+ return`<div class="panel quick"><h4>Szybkie: przester, filtr, sidechain</h4><div class="cols">${ctl(p,D(p,dk,'Przester basu'),'q')}${ctl(p,D(p,fk,'Filtr basu (jasność)'),'q')}${ctl('b',D('b','sc','Sidechain stopa → bas (siła)'),'q')}${ctl('b',D('b','screl','Sidechain: powrót'),'q')}${ctl('b',D('b','scsub','Sidechain: dodatkowo sam sub'),'q')}</div><p class="muted">Przester i filtr działają na aktywny silnik basu. Sidechain ścisza bas przy każdym uderzeniu stopy; „sam sub” dociska dodatkowo tylko najniższą warstwę (jak u Roberta Ortona), żeby stopa miała czysty dół.</p></div>`}
 function renderBass(){const e=S.b.eng||'classic';$('#bassQuick').innerHTML=quickHTML();$('#bassCtl').innerHTML=`<div class="panel"><h4>Silnik</h4><div class="cols">${ctl('b',ENGSEL)}</div>${ENGC[e]?`<p class="muted">${ENGC[e][1]}</p>`:'<p class="muted">Trzy warstwy: czysty sub, środek z filtrem drabinkowym i góra. Obsługuje obwód 808 i sample.</p>'}</div>`+(ENGC[e]?panel(ENGC[e][0],'b'+e,ENGC[e][2]):'')+BASS.map(([t,d],gi)=>gi===0?box(t,`<div class="cols">${smpRow('b','Sampel 808 (one-shot)')}${d.map(x=>ctl('b',x)).join('')}</div>`):(e!=='classic'&&gi>=1&&gi<=3)?'':panel(t,'b',d)).join('')}
 function renderMix(){$('#mixCtl').innerHTML=MIX.map(([t,p,d])=>panel(t,p,d)).join('');$('#json').value=JSON.stringify({bpm:S.bpm,k:S.k,s:S.s,c:S.c,h:S.h,b:S.b,db:S.db,fx:S.fx,m:S.m},null,1)}
 const DR=[['k','Stopa'],['s','Werbel'],['c','Klaps'],['h','Hi-hat'],['o','Open hat']];
