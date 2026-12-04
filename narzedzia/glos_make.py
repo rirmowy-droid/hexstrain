@@ -101,3 +101,46 @@ save('krzyk', fades(h, .006, .2, 1.5))
 # 5. odwrócony głos (przejścia na końcu frazy)
 r = fades(A[int(.05*SR):int(.85*SR)], .005, .5, 3.)[::-1]
 save('rev_a', fades(r, .02, .01))
+
+# ---------- barwa kobieca: TD-PSOLA (wysokość ×2) + przesunięcie formantów ----------
+def marks(x, f0):
+    P = SR/f0; m = []; i = int(np.argmax(np.abs(x[:int(P)])))
+    while i < len(x)-int(P):
+        m.append(i); c = int(i+P); w = int(P*.15)
+        lo, hi = max(0, c-w), min(len(x), c+w); i = lo+int(np.argmax(x[lo:hi])) if hi > lo else c
+    return np.array(m)
+
+def psola(x, f0, pitch=2., form=1.18, breath=.06):
+    mk = marks(x, f0); P = SR/f0; Pn = P/pitch; L = int(2*P)
+    gl = max(8, int(L/form)); win = np.hanning(gl)
+    y = np.zeros(len(x)+L); t = mk[0]
+    while t < mk[-1]:
+        j = mk[np.argmin(np.abs(mk-t))]; a = max(0, j-L//2); g = x[a:a+L]
+        if len(g) < L: break
+        g2 = np.interp(np.linspace(0, L-1, gl), np.arange(L), g)*win     # skrócony ziarno → formanty w górę
+        o = int(t)-gl//2
+        if o >= 0: y[o:o+gl] += g2
+        t += Pn
+    y = y[:len(x)]
+    if breath:                                   # odrobina oddechu: szum z barwą samogłoski
+        b = whisper(y); y = y/np.abs(y).max()+breath*b/(np.abs(b).max()+1e-9)
+    return sosfilt(butter(2, 160, 'high', fs=SR, output='sos'), y)
+
+def fshift(x, form=1.18):                        # szum/szept: proste przesunięcie formantów
+    n = int(len(x)/form); return np.interp(np.arange(n)*form, np.arange(len(x)), x)
+
+F0 = 130.81
+FA, FE, FI, FO, FU = [psola(v, F0) for v in (A, E, I, O, U)]
+for n, x in [('a', FA), ('e', FE), ('i', FI), ('o', FO), ('u', FU)]:
+    save('ch_'+n+'_f', chop(x))
+save('long_a_f', fades(FA[int(.05*SR):int(1.05*SR)], .02, .25))
+save('long_o_f', fades(FO[int(.05*SR):int(1.05*SR)], .02, .25))
+save('sz_a_f', fades(fshift(wa[int(.1*SR):int(.6*SR)]), .01, .15))
+seg = fshift(wa[int(.1*SR):int(.48*SR)]); save('wdech_f', seg*env(len(seg), 'in'))
+seg = fshift(whisper(O)[int(.1*SR):int(.56*SR)]); save('wydech_f', seg*env(len(seg), 'out'))
+seg = fshift(wi[int(.1*SR):int(.24*SR)]); save('ts_f', fades(sosfilt(butter(2, 2800, 'high', fs=SR, output='sos'), seg), .002, .08))
+hf = psola(HI[int(.05*SR):int(.7*SR)], f0med(HI[int(.05*SR):int(.7*SR)]), 1.5, 1.15, .1)
+hf = sosfilt(butter(2, [300, 8000], 'band', fs=SR, output='sos'), softclip(hf/np.abs(hf).max(), 4.))
+save('krzyk_f', fades(hf, .006, .2, 1.5))
+r = fades(FA[int(.05*SR):int(.85*SR)], .005, .5, 3.)[::-1]
+save('rev_a_f', fades(r, .02, .01))
