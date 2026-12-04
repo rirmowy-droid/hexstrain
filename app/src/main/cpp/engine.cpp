@@ -68,13 +68,13 @@ static inline double blepS(double t, double dt) { if (t < dt) { t /= dt; return 
 //         3 chip (pulse + square, stepped), 4 sync (hard-synced saw + saw), 5 bell (2-operator FM pluck, inharmonic shimmer)
 struct SynVoice {
     bool on = false; double start = 0, stop = 0, ph[8] = {0}, sp = 0, s[4] = {0, 0, 0, 0}, y = 0, G = .1, hold = 0; int cc = 0, hc = 0;
-    Param freq{220}, amp{0}, cut{1000}; double base = 1000;
+    Param freq{220}, amp{0}, cut{1000}; double base = 1000, dr = 0, drOff = 0, drMul = 1;
 };
 struct Synth {
     int model = 0; bool lead = false; std::vector<SynVoice> v; double lfo = 0, vibPh = 0, sr = 48000;
     Smooth vol, rev, dly, chG, drive, reso, det, shape, mov, crush; BQ hp1, hp2; Delay ch[2]; double chPh = 0; Param duck{1};
     double rat[8] = {1, 1, 1, 1, 1, 1, 1, 1}, ratDet = -1, vibR = 1; int rc = 0;
-    double cutBase = 2000, envAmt = .3, att = .01, dec = .3, sus = .8, rel = .3, glide = 0, srat = 2, far = 0; int lastStep = -1, stack = 0; bool poly = false; int rr = 0;
+    double cutBase = 2000, envAmt = .3, att = .01, dec = .3, sus = .8, rel = .3, glide = 0, srat = 2, far = 0, drift = 0; int lastStep = -1, stack = 0; bool poly = false; int rr = 0;
     void init(double rate, bool isLead) {
         sr = rate; lead = isLead; v.resize(isLead ? 6 : 8); for (auto& x : v) { x.freq.sr = x.amp.sr = x.cut.sr = sr; }
         for (Smooth* s : {&vol, &rev, &dly, &chG, &drive, &reso, &det, &shape, &mov, &crush}) s->init(0, sr);
@@ -288,7 +288,7 @@ struct Engine::Impl {
         y.rev.tgt = P["rev"].n(.3); y.dly.tgt = P["dly"].n(0); y.chG.tgt = P["ch"].n(.4); y.drive.tgt = P["drive"].n(.2); y.reso.tgt = P["res"].n(.2);
         y.det.tgt = P["det"].n(12); y.shape.tgt = P["shape"].n(.5); y.mov.tgt = P["mov"].n(.2); y.crush.tgt = P["crush"].n(0);
         y.cutBase = P["cut"].n(2000); y.envAmt = P["env"].n(.3); y.att = std::max(.001, P["att"].n(.01)); y.dec = std::max(.01, P["dec"].n(.3)); y.sus = P["sus"].isNull() ? .8 : P["sus"].n(.8);
-        y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2); y.far = P["far"].n(0); y.stack = (int)P["stack"].n(0); y.poly = y.model == 5 || P["poly"].n(0) != 0;
+        y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2); y.far = P["far"].n(0); y.drift = P["drift"].n(0); y.stack = (int)P["stack"].n(0); y.poly = y.model == 5 || P["poly"].n(0) != 0;
         double hp = P["hp"].n(120); if (!y.lead) hp = std::max(hp, 220.0); y.hp1.setIf(hp, .541, 0); y.hp2.setIf(hp, 1.307, 0);
     }
     void synNote(Synth& y, SynVoice& v, double t, double f, double len, double vel, bool legato) {
@@ -302,6 +302,7 @@ struct Engine::Impl {
             v.amp.cancel(t); v.amp.target(0, t, .002, nw); v.amp.lin(vel, t + y.att, nw); v.amp.target(vel * y.sus, t + y.att, y.dec / 3, nw);
             if (!v.on) for (double& p : v.ph) p = rng.next();
         }
+        if (!(legato && v.on && t < v.stop)) v.drOff = (rng.next() * 2 - 1) * y.drift * 14;   // each new note lands a little off pitch
         v.amp.target(0, t + len, y.rel / 3, nw); v.stop = t + len + y.rel * 4 + .05; v.on = true; if (!was) v.start = t;
     }
     // the pad: whole chord, held until the chord changes (or retriggered every bar / on off-beat eighths)
@@ -352,7 +353,9 @@ struct Engine::Impl {
         double mix = 0; bool any = false;
         for (auto& v : y.v) {
             if (!v.on) continue; if (t > v.stop) { v.on = false; continue; } if (t < v.start) continue; any = true;
-            double f = v.freq.at(t) * vib, a = v.amp.at(t), fc = v.cut.at(t) * fmov, x = 0;
+            if (y.drift > .001 && (v.cc & 63) == 0) { v.dr = v.dr * .995 + rng.bi() * .06; if (v.dr > 1) v.dr = 1; if (v.dr < -1) v.dr = -1; v.drMul = hzc(v.dr * y.drift * 28 + v.drOff); }
+            else if (y.drift <= .001) v.drMul = 1;
+            double f = v.freq.at(t) * vib * v.drMul, a = v.amp.at(t), fc = v.cut.at(t) * fmov, x = 0;
             if (a < 2e-5 && t > v.start + y.att + .1 && v.amp.ev.empty()) { v.on = false; continue; }   // fully faded: free the voice early
             switch (y.model) {
             case 0: for (int i = 0; i < 7; i++) { double dt = f * y.rat[i] / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; x += (2 * p - 1 - blepS(p, dt)) * (i ? .55 : 1); } x *= .28; break;
@@ -394,7 +397,7 @@ struct Engine::Impl {
         if (vo == "power") { iv[0] = 0; iv[1] = 7; iv[2] = 12; nn = 3; } else if (vo == "7") { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = q == 1 ? 11 : 10; nn = 4; }
         else if (vo == "oct") { iv[0] = 0; iv[1] = 12; nn = 2; } else { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = 12; nn = 4; }
         s.nn = nn; s.lay = (int)T["lay"].n(0); for (int i = 0; i < nn; i++) { s.f[i] = mtof(base + iv[i]); for (int k = 0; k < 5; k++) s.ph[i][k] = rng.next(); }
-        double d = T["det"].n(12); s.det[0] = hzc(-d); s.det[1] = 1; s.det[2] = hzc(d);
+        double d = T["det"].n(12), off = (rng.next() * 2 - 1) * T["drift"].n(0) * 20; s.det[0] = hzc(-d + off); s.det[1] = hzc(off); s.det[2] = hzc(d + off);
         double dec = std::max(.03, T["dec"].n(.3)), cut = T["cut"].n(2500), env = T["env"].n(.5), nw = now();
         s.amp.now(0); s.amp.set(0, t, nw); s.amp.lin(vel, t + .003, nw); s.amp.target(0, t + .005, dec / 3, nw); s.stop = t + dec * 3 + .05;
         s.cut.now(cut); s.cut.set(std::min(16000.0, cut * (1 + env * 8)), t, nw); s.cut.target(cut, t + .003, dec * .5 / 3, nw);
