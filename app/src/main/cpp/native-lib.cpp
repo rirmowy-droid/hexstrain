@@ -102,7 +102,12 @@ private:
         b.setDirection(oboe::Direction::Output)
             ->setFormat(oboe::AudioFormat::Float)
             ->setChannelCount(2)
-            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            // not the low-latency path: it gives tiny buffers (512 frames) that a busy phone cannot keep full;
+            // the normal path allows a few thousand frames of slack, and a drum machine does not need 10 ms latency
+            ->setPerformanceMode(oboe::PerformanceMode::None)
+            ->setBufferCapacityInFrames(8192)
+            // tell Android how busy the audio thread is (ADPF), so it keeps the CPU fast enough instead of saving power
+            ->setPerformanceHintEnabled(true)
             ->setSharingMode(oboe::SharingMode::Shared)
             ->setUsage(oboe::Usage::Media)
             ->setContentType(oboe::ContentType::Music)

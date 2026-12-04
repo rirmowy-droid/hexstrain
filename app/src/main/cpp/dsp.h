@@ -158,7 +158,7 @@ struct Comp {
         kC = 0.5334142869106424 * y1 - 1.272736789213631 * y2 + 0.9258856042207512 * y3 - 0.18656310191776226 * y4;
         kD = 0.08783463138207234 * y1 - 0.1694162967925622 * y2 + 0.08588057951595272 * y3 - 0.00429891410546283 * y4;
         kE = -0.042416883008123074 * y1 + 0.1115693827987602 * y2 - 0.09764676325265872 * y3 + 0.028494263462021576 * y4;
-        satRelFrames = .0025 * sr; attFrames = std::max(.001, att) * sr;
+        satRelFrames = .0025 * sr / 4; attFrames = std::max(.001, att) * sr / 4;
     }
     void set(double t, double k, double r, double a, double rl) { if (t != thr || k != knee || r != ratio || a != att || rl != rel) { thr = t; knee = std::max(0.0, k); ratio = r; att = a; rel = rl; update(); } }
     void division() {
@@ -169,15 +169,19 @@ struct Comp {
             maxAtt = -1; if (!std::isfinite(diff)) diff = -1;
             double x = std::min(0.0, std::max(-12.0, diff)); x = .25 * (x + 12);
             double x2 = x * x, relFrames = kA + kB * x + kC * x2 + kD * x2 * x + kE * x2 * x2;
-            envRate = toLin(5 / relFrames);
+            envRate = toLin(5 / (relFrames / 4));
         } else {
             if (!std::isfinite(diff) || diff > 1e8) diff = 1;
             if (maxAtt == -1 || maxAtt < diff) maxAtt = diff;
             double eff = std::max(.5, maxAtt); envRate = 1 - std::pow(.25 / eff, 1 / attFrames);
         }
     }
+    double pk4 = 0, g4 = 1; int c4 = 0;
     inline double gainFor(double absIn) {
-        if (div == 0) division(); div = (div + 1) & 31;
+        if (absIn > pk4) pk4 = absIn; if (++c4 < 4) return g4; c4 = 0; double x = pk4; pk4 = 0; g4 = gain4(x); return g4;
+    }
+    inline double gain4(double absIn) {
+        if (div == 0) division(); div = (div + 4) & 31;
         double shaped = saturate(absIn, K), atten = absIn <= .0001 ? 1 : shaped / absIn, attDb = std::max(2.0, -toDb(atten));
         double satRel = toLin(attDb / satRelFrames) - 1, rate = atten > detAvg ? satRel : 1;
         detAvg += (atten - detAvg) * rate; detAvg = std::min(1.0, detAvg); if (!std::isfinite(detAvg)) detAvg = 1;
