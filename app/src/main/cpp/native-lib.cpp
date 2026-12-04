@@ -1,0 +1,157 @@
+// Android side of the HEX▲STRAIN engine: Oboe output stream, master fade, scope, JNI entry points.
+#include <jni.h>
+#include <oboe/Oboe.h>
+#include <android/log.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include "engine.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HexStrain", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "HexStrain", __VA_ARGS__)
+
+namespace {
+
+using hex::Engine;
+
+class Player : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
+public:
+    // Opens the stream (not started) and builds a fresh engine at its rate. Returns the sample rate.
+    int init() {
+        std::lock_guard<std::mutex> g(mx);
+        closeStream();
+        if (!openStream()) return 0;
+        rate = stream->getSampleRate();
+        engine.reset(new Engine(rate));
+        gain = 0; gTarget = 0; gStep = 0;
+        LOGI("stream open: %d Hz, burst %d", rate, stream->getFramesPerBurst());
+        return rate;
+    }
+    Engine* eng() { return engine.get(); }
+    bool start() {
+        std::lock_guard<std::mutex> g(mx);
+        if (!engine) return false;
+        if (!stream && !openStream()) return false;
+        wantRun = true;
+        return stream->requestStart() == oboe::Result::OK;
+    }
+    void stop() {
+        std::lock_guard<std::mutex> g(mx);
+        wantRun = false;
+        if (stream) stream->requestStop();
+    }
+    void shutdown() { std::lock_guard<std::mutex> g(mx); wantRun = false; closeStream(); }
+    // fade the master level to target over secs (the page's gain ramps)
+    void setGain(float target, float secs) {
+        float cur = gain.load();
+        gTarget.store(target);
+        gStep.store(secs <= 0 ? 1.f : std::fabs(target - cur) / (secs * (float)rate) + 1e-9f);
+    }
+    void scope(float* out) { std::lock_guard<std::mutex> g(scMx); int w = scW; for (int i = 0; i < 1024; i++) { int k = (w + i) & 1023; out[2 * i] = scL[k]; out[2 * i + 1] = scR[k]; } }
+    int rate = 48000;
+
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* data, int32_t n) override {
+        float* out = static_cast<float*>(data);
+        Engine* e = engine.get();
+        if (!e) { std::fill(out, out + n * 2, 0.f); return oboe::DataCallbackResult::Continue; }
+        int done = 0;
+        while (done < n) {
+            int m = std::min(256, n - done);
+            e->render(bufL, bufR, m);
+            float g = gain.load(std::memory_order_relaxed), t = gTarget.load(std::memory_order_relaxed), st = gStep.load(std::memory_order_relaxed);
+            float* o = out + done * 2;
+            for (int i = 0; i < m; i++) {
+                if (g < t) { g += st; if (g > t) g = t; } else if (g > t) { g -= st; if (g < t) g = t; }
+                o[2 * i] = bufL[i] * g; o[2 * i + 1] = bufR[i] * g;
+            }
+            gain.store(g, std::memory_order_relaxed);
+            if (scMx.try_lock()) {
+                for (int i = 0; i < m; i++) { scL[scW] = o[2 * i]; scR[scW] = o[2 * i + 1]; scW = (scW + 1) & 1023; }
+                scMx.unlock();
+            }
+            done += m;
+        }
+        return oboe::DataCallbackResult::Continue;
+    }
+    // headphones pulled, Bluetooth switched: reopen on the new device at the same rate and carry on
+    void onErrorAfterClose(oboe::AudioStream*, oboe::Result err) override {
+        LOGE("stream closed: %s, reopening", oboe::convertToText(err));
+        std::thread([this] {
+            std::lock_guard<std::mutex> g(mx);
+            stream.reset();
+            if (openStream() && wantRun) stream->requestStart();
+        }).detach();
+    }
+
+private:
+    bool openStream() {
+        oboe::AudioStreamBuilder b;
+        b.setDirection(oboe::Direction::Output)
+            ->setFormat(oboe::AudioFormat::Float)
+            ->setChannelCount(2)
+            ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+            ->setSharingMode(oboe::SharingMode::Shared)
+            ->setUsage(oboe::Usage::Media)
+            ->setContentType(oboe::ContentType::Music)
+            ->setDataCallback(this)
+            ->setErrorCallback(this);
+        if (engine) b.setSampleRate(rate)->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium);
+        oboe::Result r = b.openStream(stream);
+        if (r != oboe::Result::OK) { LOGE("openStream failed: %s", oboe::convertToText(r)); stream.reset(); return false; }
+        // a few bursts of buffer: a drum machine does not need the lowest latency, and this keeps it glitch-free
+        stream->setBufferSizeInFrames(std::min(stream->getBufferCapacityInFrames(), stream->getFramesPerBurst() * 4));
+        return true;
+    }
+    void closeStream() { if (stream) { stream->stop(); stream->close(); stream.reset(); } }
+
+    std::mutex mx;
+    std::shared_ptr<oboe::AudioStream> stream;
+    std::unique_ptr<Engine> engine;
+    bool wantRun = false;
+    std::atomic<float> gain{0}, gTarget{0}, gStep{0};
+    float bufL[256], bufR[256];
+    std::mutex scMx; float scL[1024] = {0}, scR[1024] = {0}; int scW = 0;
+};
+
+Player& player() { static Player p; return p; }
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL Java_audio_hexstrain_NativeAudio_init(JNIEnv*, jclass) { return player().init(); }
+JNIEXPORT jboolean JNICALL Java_audio_hexstrain_NativeAudio_start(JNIEnv*, jclass) { bool ok = player().start(); player().setGain(1, .05f); return ok; }
+JNIEXPORT void JNICALL Java_audio_hexstrain_NativeAudio_stop(JNIEnv*, jclass) { player().stop(); }
+JNIEXPORT void JNICALL Java_audio_hexstrain_NativeAudio_shutdown(JNIEnv*, jclass) { player().shutdown(); }
+
+JNIEXPORT void JNICALL Java_audio_hexstrain_NativeAudio_post(JNIEnv* env, jclass, jstring cmds) {
+    Engine* e = player().eng(); if (!e) return;
+    const char* c = env->GetStringUTFChars(cmds, nullptr);
+    std::string all(c); env->ReleaseStringUTFChars(cmds, c);
+    // a state line can be long and holds no newlines; other commands are one per line
+    if (all.compare(0, 6, "STATE ") == 0) { e->post(all); return; }
+    size_t a = 0;
+    while (a < all.size()) {
+        size_t b = all.find('\n', a); if (b == std::string::npos) b = all.size();
+        if (b > a) e->post(all.substr(a, b - a));
+        a = b + 1;
+    }
+}
+
+JNIEXPORT jintArray JNICALL Java_audio_hexstrain_NativeAudio_status(JNIEnv* env, jclass) {
+    jintArray arr = env->NewIntArray(3);
+    Engine* e = player().eng(); if (!e) return arr;
+    hex::Status s = e->status(); jint v[3] = {s.step, s.chord, s.playing};
+    env->SetIntArrayRegion(arr, 0, 3, v);
+    return arr;
+}
+
+JNIEXPORT void JNICALL Java_audio_hexstrain_NativeAudio_scope(JNIEnv* env, jclass, jfloatArray out) {
+    float b[2048]; player().scope(b); env->SetFloatArrayRegion(out, 0, 2048, b);
+}
+
+}  // extern "C"

@@ -1,0 +1,56 @@
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Put the console page into the app
+        run: python3 tools/build_www.py
+
+      - name: Test the engine on the build machine (renders 8 s of each style)
+        run: |
+          g++ -O2 -std=c++17 -I app/src/main/cpp tools/enginetest/harness.cpp app/src/main/cpp/engine.cpp -o hexh
+          for f in tools/enginetest/*.json; do ./hexh "$f" 8 /tmp/out.wav 48000; done
+
+      - name: Build APK (test key, for installing straight on the phone)
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk hexstrain.apk
+
+      - name: Keep the APK with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: hexstrain-apk
+          path: hexstrain.apk
+
+      # Every build replaces the "test-main" release, so the download link on the phone stays the same.
+      - name: Publish as the latest test build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="test-main"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" hexstrain.apk \
+            --title "HEX▲STRAIN test build ${GITHUB_RUN_NUMBER}" \
+            --notes "Test build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA::7}. Download hexstrain.apk below and open it on your phone." \
+            --prerelease --target "$GITHUB_SHA"

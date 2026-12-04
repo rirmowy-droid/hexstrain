@@ -1,0 +1,439 @@
+// HEX▲STRAIN native engine. Each part follows the web version (index.html) closely: the same voices,
+// envelopes, shaper curves and routing, so the app sounds like the page, without the browser's limits.
+#include "engine.h"
+#include <cstring>
+
+namespace hex {
+
+static inline double mtof(double m) { return 440 * std::pow(2, (m - 69) / 12); }
+static inline double hzc(double c) { return std::pow(2, c / 1200); }
+static inline double orD(double v, double d) { return v != 0 ? v : d; }   // JS `x || d`
+
+// ---------------------------------------------------------------- drum voices
+struct Voice {
+    enum { NONE, SINE, TRI, PING, NOISE, HAT, BURST };
+    int kind = NONE, dest = 0;          // dest: 0 kick, 1 snare, 2 clap, 3 hat
+    double start = 0, stop = 0, ph = 0, amp = 0, f0 = 0, pingQ = 1;
+    bool first = true, freqAuto = false, useHp = false, useSh = false, chokeable = false;
+    Param freq, gain; BQ f1; BQ hp; Shaper sh; double metal = 0, mph[6] = {0}, mf[6] = {0};
+    // reuse without freeing the parameter timelines (no allocation on the audio thread)
+    void reset() { kind = NONE; dest = 0; start = stop = ph = amp = f0 = 0; pingQ = 1; first = true; freqAuto = useHp = useSh = chokeable = false; freq.now(0); gain.now(0); f1.reset(); hp.reset(); metal = 0; }
+};
+
+// ---------------------------------------------------------------- one bass layer (port of the 'bl' worklet)
+struct Layer {
+    int algo = 0; // 0 sub, 1 grit, 2 reese, 3 smooth, 4 rough, 5 electro, 6 buzz
+    Param freq{55}, cut{800}, syn{1.5}, env{0};
+    Smooth drive, reso, uni, shape, crush, mov, vol, chG;
+    double p[4] = {0, .31, .67, .13}, sp = 0, s[4] = {0, 0, 0, 0}, y = 0, G = .1, lfo = 0, lfo2 = 0, dr[3] = {0, 0, 0}, hold = 0, lp = 0, dc = 0, dcx = 0;
+    int hc = 0, cnt = 0; double last = 0; bool hasLast = false;
+    BQ hp; Delay chD[2]; double chPh = 0, chRate = .6;
+    Rng rng;
+    void reset() { for (double& x : p) x = 0; p[1] = .31; p[2] = .67; sp = 0; for (double& x : s) x = 0; y = 0; lp = dc = dcx = 0; hold = 0; hc = 0; }
+};
+
+// ---------------------------------------------------------------- mixer strip
+struct Par { Shaper sh; BQ tone; Smooth wet, dry; int ty = SH_TANH; double v = 0; };
+struct Clip { Shaper sh; Smooth post; };
+struct Strip { Par par; Clip clip; BQ lo, mi, hi; Smooth vol, rev, dly, ny; double in = 0; };
+
+struct Engine::Impl {
+    double sr; long long n = 0; Rng rng;
+    std::unique_ptr<State> st; const J* S = nullptr;
+    // sequencer
+    bool playing = false; long long step = 0; double nextT = 0, bEnd = 0, hp = 0; int curStep = 0;
+    // voices
+    std::vector<Voice> vs; int openHat = -1;
+    // strips and buses
+    Strip str[4];
+    struct { double in = 0, ny = 0; double crP = 0, crH = 0; Smooth crMix, mlpF; BQ mlp; Par par; Comp glue; Smooth mk; Comp nyC; Clip clip; Smooth vol; double bits = 12, down = 1; } DB;
+    struct { Param sc{1}, subSc{1}; Comp comp; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; BQ lp1[2], lp2[2], space[2]; Smooth vol; BQ msHp1, msHp2; double tone = 3200; } BB;
+    Layer L[3]; int sty = 0; double lastF[3] = {0, 0, 0};
+    // fx
+    struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
+    struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
+    struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; } MS;
+    double sd = .125;
+
+    explicit Impl(double rate) : sr(rate) {
+        vs.resize(72);
+        for (auto& s : str) { s.vol.init(1, sr); s.rev.init(0, sr); s.dly.init(0, sr); s.ny.init(0, sr); initPar(s.par); initClip(s.clip); }
+        const double EQF[4][3] = {{60, 150, 4000}, {200, 1000, 6000}, {250, 3200, 9000}, {400, 3000, 10000}};
+        for (int i = 0; i < 4; i++) { str[i].lo.init(BQ::LS, EQF[i][0], 1, 0, sr); str[i].mi.init(BQ::PK, EQF[i][1], 1, 0, sr); str[i].hi.init(BQ::HS, EQF[i][2], 1, 0, sr); }
+        DB.crMix.init(0, sr); DB.mlp.init(BQ::LP, 20000, .6, 0, sr); initPar(DB.par); DB.glue.init(sr); DB.mk.init(1, sr); DB.nyC.init(sr); DB.nyC.set(-40, 0, 20, .001, .08); initClip(DB.clip); DB.vol.init(1, sr);
+        BB.comp.init(sr); BB.comp.set(-24, 30, 12, .005, .12); BB.mk.init(1, sr); initClip(BB.clip); BB.chPost.init(1, sr); BB.wowG.init(0, sr); BB.vol.init(1, sr);
+        for (int c = 0; c < 2; c++) { BB.bump[c].init(BQ::PK, 85, 1.1, 0, sr); BB.wow[c].init((int)(sr * .05)); BB.lp1[c].init(BQ::LP, 3200, .541, 0, sr); BB.lp2[c].init(BQ::LP, 3200, 1.307, 0, sr); BB.space[c].init(BQ::HS, 450, .7, 0, sr); }
+        BB.msHp1.init(BQ::HP, 150, .541, 0, sr); BB.msHp2.init(BQ::HP, 150, 1.307, 0, sr);
+        for (int i = 0; i < 3; i++) initLayer(L[i], 0);
+        // reverb
+        RV.pre.init((int)(sr * .05));
+        const int AP[4] = {142, 107, 379, 277}; for (int i = 0; i < 4; i++) { RV.apL[i] = (int)(AP[i] * sr / 44100); RV.ap[i].init(RV.apL[i] + 2); }
+        for (int i = 0; i < 8; i++) RV.line[i].init((int)(sr * .2));
+        for (int c = 0; c < 2; c++) { RV.tone[c].init(BQ::LP, 6000, 1, 0, sr); RV.haas[c].init((int)(sr * .03)); }
+        setReverb(0, 2);
+        DL.d.init((int)(sr * 3.1)); DL.time.init(.25, sr); DL.fb.init(0, sr); DL.tone.init(BQ::LP, 3000, 1, 0, sr); DL.sh.set(SH_TANH, .25);
+        for (int c = 0; c < 2; c++) { MS.hp1[c].init(BQ::HP, 30, .541, 0, sr); MS.hp2[c].init(BQ::HP, 30, 1.307, 0, sr); MS.low[c].init(BQ::LS, 80, 1, 0, sr); MS.bump[c].init(BQ::PK, 80, 1, 0, sr); MS.wow[c].init((int)(sr * .05)); }
+        MS.glue.init(sr); MS.mk.init(1, sr); initClip(MS.clip); MS.chPost.init(1, sr); MS.wowG.init(0, sr); MS.lim.init(sr); MS.lim.set(-1, 0, 20, .001, .06); MS.out.init(1, sr);
+    }
+    void initPar(Par& p) { p.tone.init(BQ::LP, 9000, 1, 0, sr); p.wet.init(0, sr); p.dry.init(1, sr); p.sh.set(SH_LIN, 0); }
+    void initClip(Clip& c) { c.sh.set(SH_CLIP, 0); c.post.init(2, sr); }
+    void setPar(Par& p, double v, int ty) { p.v = v; p.ty = ty; p.sh.set(ty, v); p.wet.tgt = v * .9; p.dry.tgt = 1 - v * (ty == SH_PEDAL ? .8 : .55); p.tone.setIf(ty == SH_PEDAL ? 3600 - v * 1000 : ty == SH_FOLD ? 7000 : 9500 - v * 4500, 1, 0); }
+    inline double runPar(Par& p, double x) { double w = p.wet.next(), d = p.dry.next(); return x * d + (w > 1e-5 ? p.tone.run(p.sh.run(x)) * w : 0); }
+    void setClip(Clip& c, double v) { c.sh.set(SH_CLIP, v); c.post.tgt = 2 / (1 + v * .9); }
+    inline double runClip(Clip& c, double x) { return c.sh.run(x * .5) * c.post.next(); }
+    void initLayer(Layer& l, int algo) {
+        l.algo = algo; l.reset();
+        for (Smooth* s : {&l.drive, &l.reso, &l.uni, &l.shape, &l.crush, &l.mov, &l.vol, &l.chG}) s->init(0, sr);
+        l.drive.init(.4, sr); l.reso.init(.2, sr); l.uni.init(12, sr); l.shape.init(.5, sr); l.mov.init(.3, sr);
+        l.hp.init(BQ::HP, 30, .7, 0, sr); for (auto& d : l.chD) d.init((int)(sr * .05));
+        l.chRate = .5 + l.rng.next() * .3; l.env.now(0); l.freq.now(55); l.cut.now(800); l.syn.now(1.5);
+    }
+    void setReverb(int type, double size) {
+        RV.type = type; RV.size = std::min(3.0, std::max(.3, size));
+        const int base[8] = {1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116};
+        double scale = .55 + RV.size * .28;
+        double rt = type == 0 ? RV.size * .55 : RV.size;
+        for (int i = 0; i < 8; i++) { RV.len[i] = std::min((int)(sr * .19), (int)(base[i] * scale * sr / 44100)); RV.g[i] = std::pow(10, -3.0 * RV.len[i] / (sr * rt)); }
+        double a = type == 1 ? .85 : type == 2 ? .55 : type == 3 ? .45 : .3;   // the web IR's noise colour
+        RV.inA = a; RV.damp = type == 1 ? .15 : type == 2 ? .35 : type == 3 ? .4 : .55;
+        RV.preD = (type == 2 ? .022 : type == 3 ? .04 : 0) * sr;
+    }
+
+    // ---------------- state → engine (the web apply()) ----------------
+    static int dtype(const J& v) { return shapeOf(v.s("tube")); }
+    void applyAll() {
+        const J& s0 = *S;
+        const char* ids[4] = {"k", "s", "c", "h"};
+        for (int i = 0; i < 4; i++) {
+            const J& P = s0[ids[i]]; Strip& s = str[i];
+            setPar(s.par, P["drive"].n(0), dtype(P["dtype"])); setClip(s.clip, P["clip"].n(0));
+            s.lo.setIf(s.lo.f, 1, P["low"].n(0)); s.mi.setIf(s.mi.f, 1, P["mid"].n(0)); s.hi.setIf(s.hi.f, 1, P["high"].n(0));
+            s.ny.tgt = P["ny"].n(0); s.rev.tgt = P["rev"].n(0); s.dly.tgt = P["dly"].n(0); s.vol.tgt = P["vol"].n(1);
+        }
+        { const J& P = s0["db"]; DB.mlp.setIf(orD(P["mlp"].n(0), 20000), .6, 0); DB.bits = P["bits"].n(12); DB.down = P["down"].n(1); DB.crMix.tgt = P["crush"].n(0);
+          setPar(DB.par, P["sat"].n(0), shapeOf(P["stype"].s("tanh"))); double gl = P["glue"].n(0); DB.glue.set(-2 - gl * 24, 30, 2 + gl * 4, .01, .15); DB.mk.tgt = 1 + gl * .35;
+          setClip(DB.clip, P["clip"].n(0)); DB.vol.tgt = P["vol"].n(1); }
+        { const J& P = s0["b"]; std::string ch = P["char"].s("clean"); bool al = ch == "alesis"; double cp = P["comp"].n(0), a = P["charamt"].isNull() ? .5 : P["charamt"].n(.5);
+          BB.comp.set(al ? -18 - cp * 12 : -4 - cp * 20, 30, al ? 12 : 3 + cp * 5, al ? .001 : .005, al ? .05 : .12); BB.mk.tgt = al ? 1.5 + cp * .5 : 1 + cp * .35;
+          if (ch == "clean") BB.chSat.set(SH_LIN, 0); else BB.chSat.set(ch == "tape" ? SH_TUBE : SH_TANH, ch == "tape" ? .25 + a * .35 : .2 + a * .3);
+          BB.chPost.tgt = ch == "clean" ? 1 : 1 / (1 + a * .35); for (auto& b : BB.bump) b.setIf(85, 1.1, ch == "tape" ? 1 + a * 2.5 : 0); BB.wowG.tgt = ch == "tape" ? a * .00035 : 0;
+          setClip(BB.clip, P["clip"].n(0)); double sp = P["space"].isNull() ? .5 : P["space"].n(.5); for (auto& b : BB.space) b.setIf(450, .7, -sp * 15);
+          double tone = P["tone"].n(3200); for (int c = 0; c < 2; c++) { BB.lp1[c].setIf(tone, .541, 0); BB.lp2[c].setIf(tone, 1.307, 0); } BB.vol.tgt = P["vol"].n(1); }
+        { const J& F = s0["fx"]; std::string rt = F["rtype"].s("dark"); int ty = rt == "plate" ? 1 : rt == "hall" ? 2 : rt == "space" ? 3 : 0; double sz = F["rsize"].n(2);
+          if (ty != RV.type || std::fabs(sz - RV.size) > .01) setReverb(ty, sz); for (auto& t : RV.tone) t.setIf(F["rtone"].n(6000), 1, 0);
+          DL.time.tgt = F["dtime"].n(2) * sd; DL.fb.tgt = F["dfb"].n(0); DL.tone.setIf(F["dtone"].n(3000), 1, 0); }
+        { const J& M = s0["m"]; for (auto& b : MS.low) b.setIf(80, 1, M["low"].n(0) * 6); double gl = M["glue"].n(0); MS.glue.set(-3 - gl * 18, 30, 1.5 + gl * 2.5, .01, .2); MS.mk.tgt = 1 + gl * .35;
+          setClip(MS.clip, M["clip"].n(0)); std::string c = M["char"].s("clean"); double a = M["charamt"].isNull() ? .3 : M["charamt"].n(.3);
+          if (c == "tape") MS.chSat.set(SH_TUBE, .2 + a * .4); else if (c == "clip") MS.chSat.set(SH_CLIP, a); else MS.chSat.set(SH_LIN, 0);
+          MS.chPost.tgt = c == "clean" ? 1 : c == "clip" ? 1 / (1 + a * .4) : 1 / (1 + a * .3); for (auto& b : MS.bump) b.setIf(80, 1, c == "tape" ? 1 + a * 2 : 0); MS.wowG.tgt = c == "tape" ? a * .0004 : 0;
+          MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); }
+        applyLayers();
+    }
+    void applyLayers() {
+        const J& s0 = *S; int ns = (int)s0["la"]["sty"].n(1); if (ns < 1 || ns > 3) ns = 1;
+        static const int ALG[4][3] = {{0, 2, 1}, {0, 2, 1}, {0, 3, 4}, {0, 5, 6}};
+        if (ns != sty) { sty = ns; for (int i = 0; i < 3; i++) initLayer(L[i], ALG[sty][i]); }
+        const char* ids[3] = {"ls", "la", "lb"};
+        static const double LG[7] = {1, 2.2, 2.2, 2, 1.6, 1.8, 2};
+        for (int i = 0; i < 3; i++) {
+            const J& P = s0[ids[i]]; Layer& l = L[i];
+            auto setS = [&](Smooth& sm, const char* k) { const J& v = P[k]; if (!v.isNull()) sm.tgt = v.n(sm.tgt); };
+            setS(l.drive, "drive"); setS(l.reso, "reso"); setS(l.uni, "uni"); setS(l.shape, "shape"); setS(l.crush, "crush"); setS(l.mov, "mov");
+            l.vol.tgt = P["on"].n(1) ? P["vol"].n(.8) * LG[l.algo] : 0;
+            l.hp.setIf(orD(P["hp"].n(0), 30), .7, 0); l.chG.tgt = i ? P["ch"].n(0) * .7 : 0;
+        }
+    }
+
+    // ---------------- voices ----------------
+    Voice* alloc() {
+        double t = n / sr; Voice* best = nullptr;
+        for (auto& v : vs) { if (v.kind == Voice::NONE || t > v.stop) { v.reset(); return &v; } if (!best || v.stop < best->stop) best = &v; }
+        best->reset(); return best;
+    }
+    double now() const { return n / sr; }
+    void ping(double t, double f, double tau, double amp, int dest, double drop) {
+        // Web Audio plays the one-sample impulse at a fractional start time as a single sample scaled by that fraction
+        // (Chromium's sub-sample start), so every 808 hit lands a little quieter and varies. Kept for the same sound.
+        double pos = t * sr, fl = std::floor(pos), fr = pos - fl; double st0 = fr > 0 ? (fl + 1) / sr : t;
+        Voice* v = alloc(); v->kind = Voice::PING; v->dest = dest; v->start = st0; v->stop = t + std::min(4.0, tau * 7 + .05);
+        v->amp = amp * tau / 2 * sr * (fr > 0 ? fr : 1); v->f0 = f; v->pingQ = PI * f * tau; v->f1.init(BQ::BP, f, v->pingQ, 0, sr); v->freq.now(f);
+        if (drop) { v->freqAuto = true; v->freq.set(f * (1 + drop), t, now()); v->freq.exp(f * (1 - drop * .5), t + tau * 3, now()); }
+    }
+    void kick(double t, double vel) {
+        const J& K = (*S)["k"]; double tune = K["tune"].n(55); if (K["snap"].n(0)) tune = snapTune(tune); double f = tune * hzc(hp), v = vel * .6;
+        if (K["model"].s("sine") == "808") {
+            ping(t, f, K["sdec"].n(.6) / 3, v * K["sub"].n(1), 0, .04);
+            double acc = K["acc"].n(0); if (acc > 0) { Voice* b = alloc(); b->kind = Voice::BURST; b->start = t; b->stop = t + 1 / (2 * f); b->f0 = 2 * f; b->amp = v * acc; }
+        } else {
+            Voice* o = alloc(); o->kind = Voice::SINE; o->start = t; double sdec = K["sdec"].n(.6), pm = K["pmul"].n(3), pt = K["ptime"].n(.04);
+            o->stop = t + sdec * 1.6 + .1; o->freq.set(f * pm, t, now()); o->freq.exp(f, t + pt, now());
+            o->gain.set(0, t, now()); o->gain.lin(v * K["sub"].n(1), t + .002, now()); o->gain.target(0, t + .01, sdec / 4, now());
+        }
+        double body = K["body"].n(0); if (body > 0) { Voice* o = alloc(); o->kind = Voice::TRI; o->start = t; double pf = K["pf"].n(150), bd = K["bdec"].n(.06);
+            o->stop = t + bd * 2.5 + .05; o->freq.set(pf * 2.5, t, now()); o->freq.exp(pf, t + .02, now()); o->gain.set(v * body * .8, t, now()); o->gain.target(0, t + .003, bd / 3, now()); }
+        double click = K["click"].n(0); if (click > 0) { Voice* o = alloc(); o->kind = Voice::NOISE; o->start = t; o->stop = t + .04; o->f1.init(BQ::BP, K["cf"].n(4000), .8, 0, sr);
+            o->gain.set(v * click * 1.3, t, now()); o->gain.target(0, t + .001, .004, now()); }
+        double k2 = K["k2"].n(0); if (k2 > 0 && (curStep == 0 || curStep == 8)) { Voice* o = alloc(); o->kind = Voice::TRI; o->start = t; o->stop = t + .25; double kf = K["k2f"].n(120);
+            o->freq.set(kf * 2.4, t, now()); o->freq.exp(kf, t + .025, now()); o->useHp = true; o->hp.init(BQ::HP, 260, .7, 0, sr); o->useSh = true; o->sh.set(SH_CLIP, .8);
+            o->gain.set(v * k2, t, now()); o->gain.target(0, t + .004, .03, now()); }
+        duck(t);
+    }
+    double snapTune(double f) {
+        int key = (int)(*S)["key"].n(9); const int sc[7] = {0, 2, 3, 5, 7, 8, 10}; double best = f, bd = 1e9;
+        for (int m = 24; m < 48; m++) { bool in = false; for (int x : sc) if ((key + x) % 12 == m % 12) in = true; if (!in) continue; double fr = mtof(m), d = std::fabs(std::log(fr / f)); if (d < bd) { bd = d; best = fr; } }
+        return best;
+    }
+    void clapCore(double t, double v, int dest) {
+        const J& C = (*S)["c"]; double sp = C["spread"].n(.01), dec = C["dec"].n(.2);
+        Voice* o = alloc(); o->kind = Voice::NOISE; o->dest = dest; o->start = t; o->stop = t + sp * 3 + dec * 2 + .05; o->f1.init(BQ::BP, C["tone"].n(1200), 1.2, 0, sr);
+        for (double off : {0.0, sp, sp * 2}) { o->gain.set(v, t + off, now()); o->gain.target(0, t + off + .001, .003, now()); }
+        o->gain.set(v, t + sp * 3, now()); o->gain.target(0, t + sp * 3 + .001, dec / 3, now());
+    }
+    void snare(double t, double vel) {
+        const J& P = (*S)["s"]; double v = vel * .75, tu = P["tune"].n(180) * hzc(hp), bd = P["bdec"].n(.12);
+        if (P["model"].s("synth") == "808") { ping(t, tu, bd / 3, v * .55, 1, .02); ping(t, tu * 2, bd / 5, v * .35, 1, .02); }
+        else { Voice* o = alloc(); o->kind = Voice::TRI; o->dest = 1; o->start = t; o->stop = t + bd * 2.5 + .05; o->freq.set(tu * 1.2, t, now()); o->freq.exp(tu, t + .03, now());
+            o->gain.set(v * .7, t, now()); o->gain.target(0, t + .004, bd / 3, now()); }
+        double nz = P["noise"].n(0); if (nz > 0) { Voice* o = alloc(); o->kind = Voice::NOISE; o->dest = 1; o->start = t; double nd = P["ndec"].n(.15); o->stop = t + nd * 2.5 + .05;
+            o->f1.init(BQ::BP, P["nf"].n(3000), .6, 0, sr); o->gain.set(v * nz * .8, t, now()); o->gain.target(0, t + .004, nd / 3, now()); }
+        double cl = P["clap"].n(0); if (cl > 0) clapCore(t, v * cl * .8, 1);
+    }
+    void clap(double t, double v) { clapCore(t, v * .9, 2); }
+    void hat(double t, double v, bool open) {
+        const J& H = (*S)["h"]; double dec = open ? H["odec"].n(.3) : H["cdec"].n(.04), metal = H["metal"].n(.5), tone = H["tone"].n(1);
+        Voice* o = alloc(); o->kind = Voice::HAT; o->dest = 3; o->start = t; o->stop = t + dec * 3 + .05; o->useHp = true; o->hp.init(BQ::HP, H["hp"].n(7000), .7, 0, sr);
+        o->metal = metal; const double HF[6] = {205.3, 304.4, 369.6, 522.7, 540, 800}; for (int i = 0; i < 6; i++) { o->mf[i] = HF[i] * tone * hzc(hp); o->mph[i] = rng.next(); }
+        o->gain.set(v, t, now()); o->gain.target(0, t + .001, dec / 3, now());
+        int idx = (int)(o - vs.data());
+        if (open) { o->chokeable = true; openHat = idx; }
+        else if (openHat >= 0) { Voice& ov = vs[openHat]; if (ov.kind == Voice::HAT && ov.chokeable) { ov.gain.cancel(t); ov.gain.target(0, t, .006, now()); } openHat = -1; }
+    }
+    void duck(double t) {
+        const J& s0 = *S; if (s0["mute"]["k"].n(0)) return;
+        double a = s0["b"]["sc"].n(0), r = s0["b"]["screl"].n(.15) / 3, z = s0["b"]["scsub"].isNull() ? .3 : s0["b"]["scsub"].n(.3), nw = now();
+        if (a > 0) { BB.sc.cancel(t); BB.sc.set(1, t, nw); BB.sc.lin(1 - a * .95, t + .006, nw); BB.sc.target(1, t + .01, r, nw); }
+        if (z > 0) { BB.subSc.cancel(t); BB.subSc.set(1, t, nw); BB.subSc.lin(1 - z * .9, t + .006, nw); BB.subSc.target(1, t + .01, r * 1.15, nw); }
+    }
+
+    // ---------------- bass layers ----------------
+    void lnote(int id, double t, double f, double len, bool slide, double vel, bool acc) {
+        const char* ids[3] = {"ls", "la", "lb"}; const J& P = (*S)[ids[id]]; Layer& l = L[id];
+        if (!P["on"].n(1)) return;
+        double nw = now(), gl = std::max(.012, orD(P["glide"].n(0), .05));
+        bool is808 = (id == 0 && P["typ"].s() == "b808") || (l.algo == 1 && (*S)["ls"]["typ"].s() == "b808" && P["pat"].s() == "S");
+        l.freq.cancel(t);
+        if (slide && l.hasLast) { l.freq.set(l.last, t, nw); l.freq.exp(f, t + gl, nw); }
+        else if (is808 && P["pd"].n(0) > 0) { l.freq.set(f * std::pow(2, P["pd"].n(0) / 12), t, nw); l.freq.exp(f, t + orD(P["pt"].n(0), .05), nw); }
+        else l.freq.set(f, t, nw);
+        l.last = f; l.hasLast = true;
+        if (id != 0) {
+            double kt = P["kt"].isNull() ? .4 : P["kt"].n(.4), base = std::min(9000.0, P["cut"].n(800) * std::pow(f / 55, kt)), pk = std::min(14000.0, base * (1 + P["env"].n(0) * 6 * (acc ? 1.4 : 1)));
+            l.cut.cancel(t); if (slide) l.cut.target(base, t, .05, nw); else { l.cut.set(pk, t, nw); l.cut.target(base, t + .002, std::max(.02, orD(P["dec"].n(0), .2)) / 3, nw); }
+            if (l.algo == 5 && !slide) { double b = orD(P["srat"].n(0), 1.8), top = std::min(15.0, b + P["senv"].n(0) * 6 * (acc ? 1.4 : 1)); l.syn.cancel(t); l.syn.set(top, t, nw); l.syn.target(b, t + .004, orD(P["sdec"].n(0), .15) / 3, nw); }
+        } else l.cut.set(20000, t, nw);
+        double v = vel * (acc ? 1.15 : 1); if (slide) return;
+        Param& g = l.env; g.cancel(t); g.target(0, t, .0015, nw);
+        if (is808) { g.target(v, t + .004, .002, nw); g.target(0, t + .012, std::max(.05, orD(P["dec"].n(0), 1)) / 4, nw); }
+        else { g.target(v, t + .004, orD(P["att"].n(0), .004) / 3, nw); double sus = P["sus"].isNull() ? .85 : P["sus"].n(.85); g.target(v * sus, t + .02, .08, nw); g.target(0, t + len, std::max(.01, orD(P["rel"].n(0), .05)) / 3, nw); }
+    }
+    static double subF(double f) { return f > 70 ? f / 2 : f; }
+    int lowRoot(int pc, double lo) { for (int m = 12; m < 72; m++) if (m % 12 == pc && mtof(m) >= lo) return m; return 36 + pc; }
+    static double noteOff(char c, int q) { return c == '3' ? (q == 1 ? 4 : 3) : c == 'O' ? 12 : c == '5' ? 7 : c == 'L' ? -12 : 0; }
+    void layStep2(int id, const J& BX, int s, double t, int off0, int q, int oct) {
+        if (BX.isNull()) return; std::string code = BX["notes"][s].s(); if (code.empty()) return;
+        int d = 1; while (d < 16 && BX["notes"][(s + d) % 16].s().empty()) d++;
+        const char* ids[3] = {"ls", "la", "lb"}; const J& P = (*S)[ids[id]]; const J& B = (*S)["b"];
+        double len = std::max(.03, d * sd * (P["gate"].isNull() ? .9 : P["gate"].n(.9)));
+        int root = lowRoot((((int)(*S)["key"].n(9) + off0) % 12 + 12) % 12, B["lo"].n(46)); double mm = root + noteOff(code[0], q) + 12 * oct, hi = B["hi"].n(55) + (oct > 0 ? 12 : 0);
+        while (mm > hi) mm -= 12; double f = mtof(mm); if (id == 0) f = subF(f);
+        lnote(id, std::max(now(), t), f, len, BX["sl"][s].n(0) != 0, .9, BX["ac"][s].n(0) != 0);
+    }
+    void layStep(int id, int s, double t, int off0, int q) {
+        const J& s0 = *S; const J& P = id == 0 ? s0["ls"] : s0["lb"]; std::string pn = P["pat"].s("A");
+        if (!P["on"].n(1) || pn == "A") return;
+        int oct = id == 2 ? (int)P["oct"].n(0) : 0;
+        if (id == 2 && pn == "S") { layStep2(2, s0["bps"], s, t, off0, q, oct); return; }
+        layStep2(id, id == 0 ? s0["bps"] : s0["bpb"], s, t, off0, q, oct);
+    }
+
+    // ---------------- sequencer (the web schedStep) ----------------
+    void hit(int which, int val, double t, double v, int k, int s) {
+        if (!val) return; const J& s0 = *S; double hpc = s0["hpitch"].n(0), ht = s0["htime"].n(0), hv = s0["hvel"].n(0);
+        auto H = [&](double tt, double& m) { hp = (rng.next() * 2 - 1) * hpc; double tj = tt + (rng.next() * 2 - 1) * ht / 1000; m = 1 - rng.next() * hv; return std::max(now(), tj); };
+        auto fire = [&](double tt, double vv) { switch (which) { case 0: kick(tt, vv); break; case 1: snare(tt, vv); break; case 2: clap(tt, vv); break; case 3: hat(tt, vv, false); break; case 4: hat(tt, vv, true); break; } };
+        if (val == 1 || val == 3) { double m; double tt = H(t, m); fire(tt, v * m * (val == 3 ? .3 : 1)); }
+        else if (val == 2) for (int i = 0; i < k; i++) { double m; double tt = H(t + i * sd / k, m); fire(tt, v * m * (i ? .7 : 1)); }
+    }
+    void schedStep(long long stepN, double t) {
+        const J& s0 = *S; int s = (int)(stepN % 16); curStep = s; long long bar = stepN / 16;
+        const J& prog = s0["prog"]; size_t np = std::max<size_t>(1, prog.arr.size()); int bpc = std::max(1, (int)s0["bpc"].n(1));
+        int ci = (int)((bar / bpc) % (long long)np); int off0 = (int)prog[ci][0].n(0), q = (int)prog[ci][1].n(0);
+        const J& M = s0["mute"]; if (stepN % 2) t += s0["swing"].n(0) * sd * .66;
+        const J& P = s0["dp"];
+        if (!P.isNull()) {
+            if (!M["k"].n(0)) hit(0, (int)P["k"][s].n(0), t, .95, 2, s);
+            if (!M["s"].n(0)) hit(1, (int)P["s"][s].n(0), t, .8, 2, s);
+            if (!M["c"].n(0)) hit(2, (int)P["c"][s].n(0), t, .75, 2, s);
+            if (!M["h"].n(0)) { hit(3, (int)P["h"][s].n(0), t, s % 4 == 0 ? .5 : .38, 3, s); hit(4, (int)P["o"][s].n(0), t, .42, 2, s); }
+        }
+        const J& B = s0["b"]; bool bon = B["on"].isNull() ? true : B["on"].n(1) != 0;
+        if (!M["b"].n(0) && bon) { layStep(0, s, t, off0, q); layStep(2, s, t, off0, q); }
+        const J& BP = s0["bp"]; std::string code = BP["notes"][s].s();
+        if (!code.empty() && !M["b"].n(0) && bon) {
+            int d = 1; while (d < 16 && BP["notes"][(s + d) % 16].s().empty()) d++;
+            bool nextSl = BP["sl"][(s + d) % 16].n(0) != 0 && d < 16;
+            double len = nextSl ? d * sd + .03 : d * sd * B["gate"].n(.9);
+            bool slide = BP["sl"][s].n(0) != 0 && bEnd > t - .005;
+            int root = lowRoot((((int)s0["key"].n(9) + off0) % 12 + 12) % 12, B["lo"].n(46)); double mm = root + noteOff(code[0], q); while (mm > B["hi"].n(55)) mm -= 12;
+            bool hum = B["bhum"].n(0) != 0; double hj = hum ? (rng.next() * 2 - 1) * s0["htime"].n(0) / 1000 : 0, vm = hum ? 1 - rng.next() * s0["hvel"].n(0) * .6 : 1;
+            bool acc = BP["ac"][s].n(0) != 0; double A = acc ? (B["acc"].isNull() ? .5 : B["acc"].n(.5)) : 0, vel = (acc ? 1 : .8) * (1 + A * .2) * vm;
+            double tt = std::max(now(), t + hj), f = mtof(mm), HI = mtof(B["hi"].n(55)) + .5; while (f > HI) f /= 2;
+            len = std::max(.03, len);
+            lnote(1, tt, f, len, slide, vel, acc);
+            if (s0["ls"]["pat"].s("A") == "A") lnote(0, tt, subF(f), len, slide, vel, acc);
+            if (s0["lb"]["pat"].s("A") == "A") lnote(2, tt, f * std::pow(2, s0["lb"]["oct"].n(0)), len, slide, vel, acc);
+            bEnd = tt + len;
+        }
+        chord = ci;
+    }
+    int chord = 0;
+    void killAll(double t) { for (auto& l : L) { l.env.cancel(t); l.env.target(0, t, .03, now()); } }
+
+    // ---------------- per-sample processing ----------------
+    inline double voiceSample(Voice& v, double t) {
+        if (t < v.start) return 0;
+        double g = v.gain.at(t), x = 0;
+        switch (v.kind) {
+        case Voice::SINE: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = std::sin(TAU * v.ph) * g; break; }
+        case Voice::TRI: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = (1 - 4 * std::fabs(v.ph - .5)); if (v.useHp) x = v.hp.run(x); if (v.useSh) x = v.sh.run(x); x *= g; break; }
+        case Voice::PING: { if (v.freqAuto && ((int)(t * sr) & 7) == 0) v.f1.set(v.freq.at(t), v.pingQ, 0); double in = v.first ? v.amp : 0; v.first = false; x = v.f1.run(in); break; }
+        case Voice::NOISE: { x = v.f1.run(rng.bi()) * g; break; }
+        case Voice::HAT: { double m = 0; if (v.metal > 0) { for (int i = 0; i < 6; i++) { v.mph[i] += v.mf[i] / sr; if (v.mph[i] >= 1) v.mph[i] -= 1; m += v.mph[i] < .5 ? 1 : -1; } m *= v.metal * .18; }
+            if (v.metal < 1) m += rng.bi() * (1 - v.metal) * .9; x = v.hp.run(m) * g; break; }
+        case Voice::BURST: { v.ph += v.f0 / sr; x = std::sin(TAU * v.ph) * v.amp; break; }
+        }
+        return x;
+    }
+    inline double layerSample(Layer& l, double t, double& outL, double& outR) {
+        double f = l.freq.at(t), fc = l.cut.at(t), r2 = l.syn.at(t), e = l.env.at(t);
+        double drive = l.drive.next(), reso = l.reso.next(), uni = l.uni.next(), shape = l.shape.next(), crush = l.crush.next(), mov = l.mov.next(), vol = l.vol.next(), chg = l.chG.next();
+        double k = reso * 3.9, pre = 1 + drive * 5, comp = (1 + k * .45) / std::sqrt(pre);
+        auto blep = [](double tt, double dt) { if (tt < dt) { tt /= dt; return tt + tt - tt * tt - 1; } if (tt > 1 - dt) { tt = (tt - 1) / dt; return tt * tt + tt + tt + 1; } return 0.0; };
+        auto saw = [&](int i, double ff) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; return 2 * p - 1 - blep(p, dt); };
+        auto pul = [&](int i, double ff, double w) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; double q = p - w; if (q < 0) q += 1; return (p < w ? 1 : -1) + blep(p, dt) - blep(q, dt); };
+        auto tri = [&](int i, double ff) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; return 1 - 4 * std::fabs(p - .5); };
+        auto ladder = [&](double x, double fcc) { if ((l.cnt++ & 7) == 0) { double g = std::tan(PI * std::min(fcc, sr * .42) / sr); l.G = g / (1 + g); } double u = std::tanh(x * pre - k * l.y);
+            for (int j = 0; j < 4; j++) { double vv = (u - l.s[j]) * l.G, y = vv + l.s[j]; l.s[j] = y + vv; u = y; } l.y = u; return u * comp; };
+        if ((l.cnt & 127) == 0) for (int i = 0; i < 3; i++) l.dr[i] = l.dr[i] * std::pow(.9995, 128.0 / 128) + l.rng.bi() * .01;
+        double v = 0;
+        switch (l.algo) {
+        case 0: case 1: { double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = l.p[1] + dt * 2.002; if (p2 >= 1) p2 -= 1; l.p[1] = p2;
+            double x = std::sin(TAU * p) + shape * .45 * std::sin(TAU * p2) + mov * .5 * tri(2, f * .999); x /= 1 + shape * .3 + mov * .35;
+            double g = l.algo == 1 ? 1 + drive * 14 : 1 + drive * 5; v = std::tanh(x * g) / std::tanh(g);
+            if (l.algo == 1) { l.lp += (v - l.lp) * std::min(1.0, fc * TAU / sr); v = l.lp; } l.cnt++; break; }
+        case 2: { l.lfo += (.07 + mov * .5) / sr; if (l.lfo >= 1) l.lfo -= 1; double m = std::sin(TAU * l.lfo), c1 = uni * (1 + .3 * m) + l.dr[0] * 20, c2 = -uni * (1 - .3 * m) + l.dr[1] * 20;
+            v = (saw(0, f) + saw(1, f * hzc(c1)) + saw(2, f * hzc(c2)) * .9) * .3; v = ladder(v, fc * (1 + mov * .35 * m)); break; }
+        case 3: v = (saw(0, f) * .55 + saw(1, f * hzc(uni + l.dr[0] * 10)) * .45 + tri(2, f * .5) * shape * .9) * .42; v = ladder(v, fc); break;
+        case 4: { l.lfo += (2 + mov * 9) / sr; if (l.lfo >= 1) l.lfo -= 1; double w = .5 + .4 * std::sin(TAU * l.lfo);
+            double x = pul(0, f, w) * .5 + pul(1, f * hzc(uni), .5) * .3 + saw(2, f * hzc(-uni)) * .3;
+            int ds = 1 + (int)std::floor(crush * 7); if (++l.hc >= ds) { l.hc = 0; double qq = std::pow(2, 16 - crush * 12); l.hold = std::round(x * qq) / qq; } x = l.hold;
+            x *= 1 + drive * 18; x = x > .9 ? .9 : x < -.6 ? -.6 : x; x -= .15; v = ladder(x * .8, fc); break; }
+        case 5: { double rr = r2 + .001, dt = f / sr, p = l.p[0] + dt; bool wr = p >= 1; if (wr) p -= 1; l.p[0] = p; double ps = l.sp + dt * rr, corr = 0;
+            if (wr) { double b = 2 * (ps - std::floor(ps)) - 1; ps = p * rr; double af = 2 * (ps - std::floor(ps)) - 1; corr = (af - b) * .5 * blep(p, dt); } if (ps >= 1) ps -= std::floor(ps); l.sp = ps;
+            double sy = 2 * ps - 1 - blep(ps, std::min(.5, dt * rr)) - corr; v = (sy * .5 + saw(1, f * hzc(uni)) * .3 + pul(2, f * .5, .5) * shape * .45) * .6; v = ladder(v, fc); break; }
+        default: { l.lfo2 += f * (.12 + shape * .5) / sr; if (l.lfo2 >= 1) l.lfo2 -= 1; double cents = -(l.lfo2 * 2 - 1) * mov * 60;
+            double dt3 = f * .5 / sr, p3 = l.p[2] + dt3; if (p3 >= 1) p3 -= 1; l.p[2] = p3;
+            v = pul(0, f * hzc(cents), .5) * .45 + pul(1, f * hzc(uni + cents), .5) * .3 + std::sin(TAU * p3) * crush * .6; v = ladder(v, fc); }
+        }
+        double y = v - l.dcx + .9995 * l.dc; l.dcx = v; l.dc = y;
+        double h = l.hp.run(y * e), oL = h, oR = h;
+        if (chg > 1e-4) {
+            l.chPh += l.chRate / sr; if (l.chPh >= 1) l.chPh -= 1; double sn = std::sin(TAU * l.chPh);
+            l.chD[0].push(h); l.chD[1].push(h);
+            double d0 = l.chD[0].read((.011 + .002 * sn) * sr), d1 = l.chD[1].read((.016 + .004 * sn) * sr), gl, gr, gl2, gr2;
+            panGains(-.75, gl, gr); panGains(.75, gl2, gr2); oL += (d0 * gl + d1 * gl2) * chg; oR += (d0 * gr + d1 * gr2) * chg;
+        }
+        outL = oL * vol; outR = oR * vol; return 0;
+    }
+    inline void reverb(double in, double& oL, double& oR) {
+        RV.pre.push(in); double x = RV.preD > 0 ? RV.pre.read(RV.preD) : in;
+        RV.inLp += (x - RV.inLp) * RV.inA; x = RV.inLp;
+        for (int i = 0; i < 4; i++) { double z = RV.ap[i].read(RV.apL[i] - 1), y = z - .7 * x; RV.ap[i].push(x + .7 * y); x = y; }
+        double yv[8], sum = 0; for (int i = 0; i < 8; i++) { yv[i] = RV.line[i].read(RV.len[i] - 1); sum += yv[i]; }
+        double h = sum * .25;
+        for (int i = 0; i < 8; i++) { double v = yv[i] - h; RV.lpS[i] += (v - RV.lpS[i]) * (1 - RV.damp); RV.line[i].push(RV.lpS[i] * RV.g[i] + x * ((i & 1) ? .5 : -.5)); }
+        double l = (yv[0] + yv[2] + yv[4] + yv[6]) * .35, r = (yv[1] + yv[3] + yv[5] + yv[7]) * .35;
+        l = RV.tone[0].run(l); r = RV.tone[1].run(r);
+        RV.haas[0].push(l); RV.haas[1].push(r); oL = RV.haas[0].read(.003 * sr) * .8; oR = RV.haas[1].read(.017 * sr) * .8;
+    }
+
+    void render(float* outL, float* outR, int frames, Engine* E) {
+        for (int i = 0; i < frames; i++) {
+            double t = n / sr;
+            if (S && playing) { while (nextT < t + .05) { schedStep(step, nextT); E->stepNow.store((int)(step % 16)); E->chordNow.store(chord); nextT += sd; step++; } }
+            // drums
+            for (auto& s : str) s.in = 0;
+            for (auto& v : vs) { if (v.kind == Voice::NONE) continue; if (t > v.stop) { v.kind = Voice::NONE; continue; } str[v.dest].in += voiceSample(v, t); }
+            double db = 0, rev = 0, dly = 0, ny = 0;
+            for (auto& s : str) { double x = runPar(s.par, s.in); x = runClip(s.clip, x); x = s.hi.run(s.mi.run(s.lo.run(x))); x *= s.vol.next(); db += x; rev += x * s.rev.next(); dly += x * s.dly.next(); ny += x * s.ny.next(); }
+            // drum bus
+            { double mix = DB.crMix.next(); double x = db;
+              if (mix > .001) { if (++DB.crP >= DB.down) { DB.crP = 0; double q = std::pow(2, DB.bits - 1); DB.crH = std::round(x * q) / q; } x = x * (1 - mix * .85) + DB.crH * mix; }
+              x = DB.mlp.run(x); x = runPar(DB.par, x); x = DB.glue.run1(x) * DB.mk.next();
+              double nyx = DB.nyC.run1(ny) * 2.2; x = runClip(DB.clip, x + nyx); db = x * DB.vol.next(); }
+            // bass layers → bass bus
+            double bl = 0, br = 0, sc = BB.sc.at(t), ssc = BB.subSc.at(t);
+            for (int k = 0; k < 3; k++) { double a, b; layerSample(L[k], t, a, b); if (k == 0) { a *= ssc; b *= ssc; } bl += a; br += b; }
+            bl *= sc; br *= sc;
+            { BB.comp.run(bl, br); double g = BB.mk.next(); bl *= g; br *= g;
+              double cp = BB.clip.post.next(); bl = BB.clip.sh.run(bl * .5) * cp; br = BB.clip.sh.run(br * .5) * cp;
+              double chp = BB.chPost.next(); bl = BB.chSat.run(bl) * chp; br = BB.chSat.run(br) * chp;
+              bl = BB.bump[0].run(bl); br = BB.bump[1].run(br);
+              double wg = BB.wowG.next(); BB.wowPh += .55 / sr; if (BB.wowPh >= 1) BB.wowPh -= 1; double wd = (.004 + wg * std::sin(TAU * BB.wowPh)) * sr;
+              BB.wow[0].push(bl); BB.wow[1].push(br); if (wg > 1e-7) { bl = BB.wow[0].read(wd); br = BB.wow[1].read(wd); } else { bl = BB.wow[0].read(.004 * sr); br = BB.wow[1].read(.004 * sr); }
+              bl = BB.space[0].run(BB.lp2[0].run(BB.lp1[0].run(bl))); br = BB.space[1].run(BB.lp2[1].run(BB.lp1[1].run(br)));
+              double v = BB.vol.next(); bl *= v; br *= v;
+              double mid = (bl + br) * .5, side = BB.msHp2.run(BB.msHp1.run((bl - br) * .5)); bl = mid + side; br = mid - side; }
+            // fx
+            double rl, rr; reverb(rev, rl, rr);
+            double dt = DL.time.next(); double de = DL.d.read(dt * sr - 1); double dto = DL.tone.run(de); DL.d.push(dly + DL.sh.run(dto) * DL.fb.next()); double dout = dto * .7;
+            // master
+            double ml = (db + bl + rl + dout) * .5, mr = (db + br + rr + dout) * .5;
+            ml = MS.low[0].run(MS.hp2[0].run(MS.hp1[0].run(ml))); mr = MS.low[1].run(MS.hp2[1].run(MS.hp1[1].run(mr)));
+            MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g;
+            double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp;
+            double chp = MS.chPost.next(); ml = MS.chSat.run(ml) * chp; mr = MS.chSat.run(mr) * chp;
+            ml = MS.bump[0].run(ml); mr = MS.bump[1].run(mr);
+            { double wg = MS.wowG.next(); MS.wowPh += .5 / sr; if (MS.wowPh >= 1) MS.wowPh -= 1; double wd = (.004 + wg * std::sin(TAU * MS.wowPh)) * sr; MS.wow[0].push(ml); MS.wow[1].push(mr); ml = MS.wow[0].read(wd); mr = MS.wow[1].read(wd); }
+            MS.lim.run(ml, mr); double o = MS.out.next();
+            ml *= o; mr *= o;
+            outL[i] = (float)std::max(-1.0, std::min(1.0, ml)); outR[i] = (float)std::max(-1.0, std::min(1.0, mr));
+            n++;
+        }
+    }
+};
+
+Engine::Engine(double sampleRate) : p(new Impl(sampleRate)), sr(sampleRate) {}
+Engine::~Engine() { delete p; delete pending.exchange(nullptr); delete retired.exchange(nullptr); }
+
+void Engine::post(const std::string& line) {
+    if (line.compare(0, 6, "STATE ") == 0) {
+        auto* s = new State(); s->j = JP(line.substr(6)).parse();
+        delete pending.exchange(s); delete retired.exchange(nullptr);
+    } else if (line == "PLAY") playReq.store(1);
+    else if (line == "STOP") playReq.store(2);
+}
+
+void Engine::render(float* L, float* R, int n) {
+    if (State* s = pending.exchange(nullptr)) {
+        State* old = p->st.release(); p->st.reset(s); p->S = &p->st->j;
+        p->sd = 60.0 / std::max(30.0, p->st->j["bpm"].n(120)) / 4;
+        p->applyAll(); if (State* prev = retired.exchange(old)) delete prev;
+    }
+    int r = playReq.exchange(0);
+    if (r == 1 && p->S) { p->playing = true; p->step = 0; p->bEnd = 0; p->nextT = p->now() + .06; playingFlag.store(1); }
+    if (r == 2) { p->playing = false; p->killAll(p->now()); playingFlag.store(0); }
+    p->render(L, R, n, this);
+}
+
+}  // namespace hex
