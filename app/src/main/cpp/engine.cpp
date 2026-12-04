@@ -58,7 +58,7 @@ struct Layer {
 
 // ---------------------------------------------------------------- stab (short chord hit for accents)
 struct Stab {
-    bool on = false; int typ = 0, nn = 0, cc = 0; double start = 0, stop = 0, f[5] = {0}, ph[5][3] = {{0}}, det[3] = {1, 1, 1}, vel = 1;
+    bool on = false; int typ = 0, nn = 0, cc = 0, lay = 0; double start = 0, stop = 0, f[5] = {0}, ph[5][5] = {{0}}, det[3] = {1, 1, 1}, vel = 1;
     Param amp, cut; BQ lp;
 };
 static inline double blepS(double t, double dt) { if (t < dt) { t /= dt; return t + t - t * t - 1; } if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; } return 0.0; }
@@ -100,7 +100,7 @@ struct Engine::Impl {
     struct { Param sc{1}, subSc{1}; Comp comp; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; BQ lp1[2], lp2[2], space[2]; Smooth vol; BQ msHp1, msHp2; double tone = 3200; } BB;
     Layer L[3]; int sty = 0; double lastF[3] = {0, 0, 0};
     Synth PD, LD; double padEnd = 0; int padChord = -1;
-    std::vector<Stab> stabs; struct { Param duck{1}; BQ hp1, hp2; Smooth vol, rev, dly, width; Shaper sh; double drv = 0, bits = 16, crush = 0, crP = 0, crH = 0; Delay haas; } SB;
+    std::vector<Stab> stabs; struct { Param duck{1}; BQ hp1, hp2; Smooth vol, rev, dly, width; Shaper sh; double drv = 0, bits = 16, crush = 0, crP = 0, crH = 0; Delay haas; Delay ch[2]; double chPh = 0; Smooth chG; } SB;
     // fx
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
@@ -110,7 +110,7 @@ struct Engine::Impl {
     explicit Impl(double rate) : sr(rate) {
         PD.init(sr, false); LD.init(sr, true);
         stabs.resize(12); for (auto& s : stabs) { s.amp.sr = s.cut.sr = sr; } SB.duck.sr = sr; SB.hp1.init(BQ::HP, 220, .541, 0, sr); SB.hp2.init(BQ::HP, 220, 1.307, 0, sr);
-        SB.vol.init(0, sr); SB.rev.init(0, sr); SB.dly.init(0, sr); SB.width.init(.5, sr); SB.haas.init((int)(sr * .02)); SB.sh.set(SH_TANH, 0);
+        SB.vol.init(0, sr); SB.rev.init(0, sr); SB.dly.init(0, sr); SB.width.init(.5, sr); SB.haas.init((int)(sr * .02)); SB.sh.set(SH_TANH, 0); SB.ch[0].init((int)(sr * .04)); SB.ch[1].init((int)(sr * .04)); SB.chG.init(0, sr);
         k2sh.set(SH_CLIP, .8); act.reserve(80); vs.resize(72); for (auto& v : vs) v.setRate(sr);
         BB.sc.sr = BB.subSc.sr = sr;
         for (auto& s : str) { s.vol.init(1, sr); s.rev.init(0, sr); s.dly.init(0, sr); s.ny.init(0, sr); initPar(s.par); initClip(s.clip); }
@@ -187,7 +187,7 @@ struct Engine::Impl {
           MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); }
         applyLayers();
         { const J& T = s0["st"]; SB.vol.tgt = T["on"].isNull() || T["on"].n(1) ? T["vol"].n(.6) : 0; SB.rev.tgt = T["rev"].n(.3); SB.dly.tgt = T["dly"].n(0); SB.width.tgt = T["width"].n(.5);
-          SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
+          SB.chG.tgt = T["ch"].n(0); SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
         applySyn(PD, s0["pd"]); applySyn(LD, s0["ld"]);
     }
     void applyLayers() {
@@ -393,7 +393,7 @@ struct Engine::Impl {
         int iv[5]; int nn = 0;
         if (vo == "power") { iv[0] = 0; iv[1] = 7; iv[2] = 12; nn = 3; } else if (vo == "7") { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = q == 1 ? 11 : 10; nn = 4; }
         else if (vo == "oct") { iv[0] = 0; iv[1] = 12; nn = 2; } else { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = 12; nn = 4; }
-        s.nn = nn; for (int i = 0; i < nn; i++) { s.f[i] = mtof(base + iv[i]); for (int k = 0; k < 3; k++) s.ph[i][k] = rng.next(); }
+        s.nn = nn; s.lay = (int)T["lay"].n(0); for (int i = 0; i < nn; i++) { s.f[i] = mtof(base + iv[i]); for (int k = 0; k < 5; k++) s.ph[i][k] = rng.next(); }
         double d = T["det"].n(12); s.det[0] = hzc(-d); s.det[1] = 1; s.det[2] = hzc(d);
         double dec = std::max(.03, T["dec"].n(.3)), cut = T["cut"].n(2500), env = T["env"].n(.5), nw = now();
         s.amp.now(0); s.amp.set(0, t, nw); s.amp.lin(vel, t + .003, nw); s.amp.target(0, t + .005, dec / 3, nw); s.stop = t + dec * 3 + .05;
@@ -412,6 +412,9 @@ struct Engine::Impl {
             } else {            // witch / rave: three detuned saws
                 for (int k = 0; k < 3; k++) { double ff = f * s.det[k], dt = ff / sr, p = s.ph[i][k] + dt; if (p >= 1) p -= 1; s.ph[i][k] = p; v += (2 * p - 1 - blepS(p, dt)) * .33; }
             }
+            // extra layers: a soft pulse an octave up (body, the "indie keys" shimmer) and a glassy sine two octaves up
+            if (s.lay >= 1) { double dt = f * 2 * s.det[0] / sr, p = s.ph[i][3] + dt; if (p >= 1) p -= 1; s.ph[i][3] = p; double q2 = p - .35; if (q2 < 0) q2 += 1; v += ((p < .35 ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * .22; }
+            if (s.lay >= 2) { double dt = f * 4 * s.det[2] / sr, p = s.ph[i][4] + dt; if (p >= 1) p -= 1; s.ph[i][4] = p; v += fsin(p) * .18 * std::exp(-(t - s.start) * 5); }
             x += v;
         }
         return s.lp.run(x / std::sqrt((double)std::max(1, s.nn))) * a;
@@ -439,6 +442,8 @@ struct Engine::Impl {
         else { g.target(v, t + .004, orD(P["att"].n(0), .004) / 3, nw); double sus = P["sus"].isNull() ? .85 : P["sus"].n(.85); g.target(v * sus, t + .02, .08, nw); g.target(0, t + len, std::max(.01, orD(P["rel"].n(0), .05)) / 3, nw); }
     }
     static double subF(double f) { return f > 70 ? f / 2 : f; }
+    // the sub layer's pitch: default only folds high notes down; "oct" -1 always plays an octave under the bass line
+    double subOf(double f) { return (*S)["ls"]["oct"].n(0) < 0 ? (f / 2 >= 27 ? f / 2 : f) : subF(f); }
     int lowRoot(int pc, double lo) { for (int m = 12; m < 72; m++) if (m % 12 == pc && mtof(m) >= lo) return m; return 36 + pc; }
     static double noteOff(char c, int q) { return c == '3' ? (q == 1 ? 4 : 3) : c == 'O' ? 12 : c == '5' ? 7 : c == 'L' ? -12 : 0; }
     void layStep2(int id, const J& BX, int s, double t, int off0, int q, int oct) {
@@ -447,7 +452,7 @@ struct Engine::Impl {
         const char* ids[3] = {"ls", "la", "lb"}; const J& P = (*S)[ids[id]]; const J& B = (*S)["b"];
         double len = std::max(.03, d * sd * (P["gate"].isNull() ? .9 : P["gate"].n(.9)));
         int root = lowRoot((((int)(*S)["key"].n(9) + off0) % 12 + 12) % 12, B["lo"].n(46)); double mm = root + noteOff(code[0], q) + 12 * oct, hi = B["hi"].n(55) + (oct > 0 ? 12 : 0);
-        while (mm > hi) mm -= 12; double f = mtof(mm); if (id == 0) f = subF(f);
+        while (mm > hi) mm -= 12; double f = mtof(mm); if (id == 0) f = subOf(f);
         lnote(id, std::max(now(), t), f, len, BX["sl"][s].n(0) != 0, .9, BX["ac"][s].n(0) != 0);
     }
     void layStep(int id, int s, double t, int off0, int q) {
@@ -492,7 +497,7 @@ struct Engine::Impl {
             double tt = std::max(now(), t + hj), f = mtof(mm), HI = mtof(B["hi"].n(55)) + .5; while (f > HI) f /= 2;
             len = std::max(.03, len);
             lnote(1, tt, f, len, slide, vel, acc);
-            if (s0["ls"]["pat"].s("A") == "A") lnote(0, tt, subF(f), len, slide, vel, acc);
+            if (s0["ls"]["pat"].s("A") == "A") lnote(0, tt, subOf(f), len, slide, vel, acc);
             if (s0["lb"]["pat"].s("A") == "A") lnote(2, tt, f * std::pow(2, s0["lb"]["oct"].n(0)), len, slide, vel, acc);
             bEnd = tt + len;
         }
@@ -625,7 +630,10 @@ struct Engine::Impl {
                 if (SB.drv > .01) x = SB.sh.run(x * (1 + SB.drv * 2)) / (1 + SB.drv * .6);
                 x = SB.hp2.run(SB.hp1.run(x)) * dk * vol; SB.haas.push(x); double h = SB.haas.readI((int)(.009 * sr)) * w * .5;
                 sl = x + h; sr2 = x - h; MT(10, x); rev += x * rv; dly += x * dv;
-              } else SB.haas.push(0); }
+                double cg = SB.chG.next(); SB.chPh += .5 / sr; if (SB.chPh >= 1) SB.chPh -= 1; double sn = fsin(SB.chPh);
+                SB.ch[0].push(x); SB.ch[1].push(x);
+                if (cg > 1e-4) { double c0 = SB.ch[0].read((.013 + .004 * sn) * sr), c1 = SB.ch[1].read((.019 - .005 * sn) * sr); sl = sl * (1 - cg * .3) + c0 * cg; sr2 = sr2 * (1 - cg * .3) + c1 * cg; }
+              } else { SB.haas.push(0); SB.ch[0].push(0); SB.ch[1].push(0); } }
             // pad and lead
             double pl, pr, ll, lr; synRev = synDly = 0; synSample(PD, t, pl, pr); synSample(LD, t, ll, lr); MT(11, pl); MT(12, ll); rev += synRev; dly += synDly; sl += pl + ll; sr2 += pr + lr;
             // fx
