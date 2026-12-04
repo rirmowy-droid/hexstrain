@@ -104,7 +104,7 @@ struct Engine::Impl {
     // fx
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
-    struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; } MS;
+    struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; BQ sideHp[2], gritBp[2], hissHp[2]; Smooth width, grit; double gEnv = 0; } MS;
     int rootPc = 9; double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
 
     explicit Impl(double rate) : sr(rate) {
@@ -130,6 +130,8 @@ struct Engine::Impl {
         DL.d.init((int)(sr * 3.1)); DL.time.init(.25, sr); DL.fb.init(0, sr); DL.tone.init(BQ::LP, 3000, 1, 0, sr); DL.sh.set(SH_TANH, .25);
         for (int c = 0; c < 2; c++) { MS.hp1[c].init(BQ::HP, 30, .541, 0, sr); MS.hp2[c].init(BQ::HP, 30, 1.307, 0, sr); MS.low[c].init(BQ::LS, 80, 1, 0, sr); MS.bump[c].init(BQ::PK, 80, 1, 0, sr); MS.wow[c].init((int)(sr * .05)); }
         MS.glue.init(sr); MS.mk.init(1, sr); initClip(MS.clip); MS.chPost.init(1, sr); MS.wowG.init(0, sr); MS.lim.init(sr); MS.lim.set(-1, 0, 20, .001, .06); MS.out.init(1, sr);
+        MS.sideHp[0].init(BQ::HP, 250, .541, 0, sr); MS.sideHp[1].init(BQ::HP, 250, 1.307, 0, sr); MS.gritBp[0].init(BQ::HP, 600, .7, 0, sr); MS.gritBp[1].init(BQ::LP, 4000, .7, 0, sr);
+        MS.hissHp[0].init(BQ::HP, 3500, .7, 0, sr); MS.hissHp[1].init(BQ::HP, 3500, .7, 0, sr); MS.width.init(0, sr); MS.grit.init(0, sr);
     }
     void initPar(Par& p) { p.tone.init(BQ::LP, 9000, 1, 0, sr); p.wet.init(0, sr); p.dry.init(1, sr); p.sh.set(SH_LIN, 0); }
     void initClip(Clip& c) { c.sh.set(SH_CLIP, 0); c.post.init(2, sr); }
@@ -184,7 +186,7 @@ struct Engine::Impl {
           setClip(MS.clip, M["clip"].n(0)); std::string c = M["char"].s("clean"); double a = M["charamt"].isNull() ? .3 : M["charamt"].n(.3);
           if (c == "tape") MS.chSat.set(SH_TUBE, .2 + a * .4); else if (c == "clip") MS.chSat.set(SH_CLIP, a); else MS.chSat.set(SH_LIN, 0);
           MS.chPost.tgt = c == "clean" ? 1 : c == "clip" ? 1 / (1 + a * .4) : 1 / (1 + a * .3); for (auto& b : MS.bump) b.setIf(80, 1, c == "tape" ? 1 + a * 2 : 0); MS.wowG.tgt = c == "tape" ? a * .0004 : 0;
-          MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); }
+          MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); MS.width.tgt = M["width"].n(0); MS.grit.tgt = M["grit"].n(0); }
         applyLayers();
         { const J& T = s0["st"]; SB.vol.tgt = T["on"].isNull() || T["on"].n(1) ? T["vol"].n(.6) : 0; SB.rev.tgt = T["rev"].n(.3); SB.dly.tgt = T["dly"].n(0); SB.width.tgt = T["width"].n(.5);
           SB.chG.tgt = T["ch"].n(0); SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
@@ -444,9 +446,9 @@ struct Engine::Impl {
         if (is808) { g.target(v, t + .004, .002, nw); g.target(0, t + .012, std::max(.05, orD(P["dec"].n(0), 1)) / 4, nw); }
         else { g.target(v, t + .004, orD(P["att"].n(0), .004) / 3, nw); double sus = P["sus"].isNull() ? .85 : P["sus"].n(.85); g.target(v * sus, t + .02, .08, nw); g.target(0, t + len, std::max(.01, orD(P["rel"].n(0), .05)) / 3, nw); }
     }
-    static double subF(double f) { return f > 70 ? f / 2 : f; }
+    static double subF(double f) { return f > 100 ? f / 2 : f; }   // reference tracks keep the bass at 50–90 Hz, so only really high notes fold down
     // the sub layer's pitch: default only folds high notes down; "oct" -1 always plays an octave under the bass line
-    double subOf(double f) { return (*S)["ls"]["oct"].n(0) < 0 ? (f / 2 >= 27 ? f / 2 : f) : subF(f); }
+    double subOf(double f) { return (*S)["ls"]["oct"].n(0) < 0 ? (f / 2 >= 45 ? f / 2 : f) : subF(f); }
     int lowRoot(int pc, double lo) { for (int m = 12; m < 72; m++) if (m % 12 == pc && mtof(m) >= lo) return m; return 36 + pc; }
     static double noteOff(char c, int q) { return c == '3' ? (q == 1 ? 4 : 3) : c == 'O' ? 12 : c == '5' ? 7 : c == 'L' ? -12 : 0; }
     void layStep2(int id, const J& BX, int s, double t, int off0, int q, int oct) {
@@ -645,7 +647,15 @@ struct Engine::Impl {
             if (dlIdle < (long)(sr * 6)) { double dt = DL.time.next(); double de = DL.d.read(dt * sr - 1); double dto = DL.tone.run(de); DL.d.push(dly + DL.sh.run(dto) * DL.fb.next()); dout = dto * .7; }
             // master
             MT(18, rl); MT(19, dout); double ml = (db + bl + rl + dout + sl) * MTRIM, mr = (db + br + rr + dout + sr2) * MTRIM; MT(13, ml);
-            ml = MS.hp2[0].run(MS.hp1[0].run(ml)); mr = MS.hp2[1].run(MS.hp1[1].run(mr)); if (MS.low[0].g != 0) { ml = MS.low[0].run(ml); mr = MS.low[1].run(mr); }
+            ml = MS.hp2[0].run(MS.hp1[0].run(ml)); mr = MS.hp2[1].run(MS.hp1[1].run(mr));
+            // grit: the mids (600 Hz–4 kHz) hard-driven in parallel, plus hiss that follows the music's level, different
+            // in each channel: the noisy, wide top the reference records have and clean synths lack
+            { double gr = MS.grit.next(); double mid = (ml + mr) * .5;
+              double b = MS.gritBp[1].run(MS.gritBp[0].run(mid)); double a = std::fabs(mid); MS.gEnv += (a - MS.gEnv) * (a > MS.gEnv ? .02 : .0004);
+              if (gr > 1e-4) { double d = ftanh(b * 9) * .12 * gr; double nc = rng.bi(), nL = MS.hissHp[0].run(nc * .7 + rng.bi() * .5), nR = MS.hissHp[1].run(nc * .7 + rng.bi() * .5); double h = MS.gEnv * gr * .22;
+                ml += d + nL * h; mr += d + nR * h; } }
+            // width: lift the side signal above 250 Hz (the low end stays mono)
+            { double w = MS.width.next(); if (w > 1e-4) { double m = (ml + mr) * .5, s = (ml - mr) * .5; s += MS.sideHp[1].run(MS.sideHp[0].run(s)) * w; ml = m + s; mr = m - s; } } if (MS.low[0].g != 0) { ml = MS.low[0].run(ml); mr = MS.low[1].run(mr); }
             MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g; MT(14, ml);
             double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp; MT(15, ml);
             double chp = MS.chPost.next(); ml = MS.chSat.run(ml * CTRIM) * chp / CTRIM; mr = MS.chSat.run(mr * CTRIM) * chp / CTRIM;
