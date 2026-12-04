@@ -47,6 +47,13 @@ struct Layer {
     void reset() { for (double& x : p) x = 0; p[1] = .31; p[2] = .67; sp = 0; for (double& x : s) x = 0; y = 0; lp = dc = dcx = 0; hold = 0; hc = 0; }
 };
 
+// ---------------------------------------------------------------- stab (short chord hit for accents)
+struct Stab {
+    bool on = false; int typ = 0, nn = 0, cc = 0; double start = 0, stop = 0, f[5] = {0}, ph[5][3] = {{0}}, det[3] = {1, 1, 1}, vel = 1;
+    Param amp, cut; BQ lp;
+};
+static inline double blepS(double t, double dt) { if (t < dt) { t /= dt; return t + t - t * t - 1; } if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; } return 0.0; }
+
 // ---------------------------------------------------------------- mixer strip
 struct Par { Shaper sh; BQ tone; Smooth wet, dry; int ty = SH_TANH; double v = 0; };
 struct Clip { Shaper sh; Smooth post; };
@@ -64,6 +71,7 @@ struct Engine::Impl {
     struct { double in = 0, ny = 0; double crP = 0, crH = 0; Smooth crMix, mlpF; BQ mlp; Par par; Comp glue; Smooth mk; Comp nyC; Clip clip; Smooth vol; double bits = 12, down = 1; } DB;
     struct { Param sc{1}, subSc{1}; Comp comp; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; BQ lp1[2], lp2[2], space[2]; Smooth vol; BQ msHp1, msHp2; double tone = 3200; } BB;
     Layer L[3]; int sty = 0; double lastF[3] = {0, 0, 0};
+    std::vector<Stab> stabs; struct { Param duck{1}; BQ hp1, hp2; Smooth vol, rev, dly, width; Shaper sh; double drv = 0, bits = 16, crush = 0, crP = 0, crH = 0; Delay haas; } SB;
     // fx
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
@@ -71,6 +79,8 @@ struct Engine::Impl {
     double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
 
     explicit Impl(double rate) : sr(rate) {
+        stabs.resize(12); for (auto& s : stabs) { s.amp.sr = s.cut.sr = sr; } SB.duck.sr = sr; SB.hp1.init(BQ::HP, 150, .541, 0, sr); SB.hp2.init(BQ::HP, 150, 1.307, 0, sr);
+        SB.vol.init(0, sr); SB.rev.init(0, sr); SB.dly.init(0, sr); SB.width.init(.5, sr); SB.haas.init((int)(sr * .02)); SB.sh.set(SH_TANH, 0);
         k2sh.set(SH_CLIP, .8); act.reserve(80); vs.resize(72); for (auto& v : vs) v.setRate(sr);
         BB.sc.sr = BB.subSc.sr = sr;
         for (auto& s : str) { s.vol.init(1, sr); s.rev.init(0, sr); s.dly.init(0, sr); s.ny.init(0, sr); initPar(s.par); initClip(s.clip); }
@@ -146,6 +156,8 @@ struct Engine::Impl {
           MS.chPost.tgt = c == "clean" ? 1 : c == "clip" ? 1 / (1 + a * .4) : 1 / (1 + a * .3); for (auto& b : MS.bump) b.setIf(80, 1, c == "tape" ? 1 + a * 2 : 0); MS.wowG.tgt = c == "tape" ? a * .0004 : 0;
           MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); }
         applyLayers();
+        { const J& T = s0["st"]; SB.vol.tgt = T["on"].isNull() || T["on"].n(1) ? T["vol"].n(.6) : 0; SB.rev.tgt = T["rev"].n(.3); SB.dly.tgt = T["dly"].n(0); SB.width.tgt = T["width"].n(.5);
+          SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
     }
     void applyLayers() {
         const J& s0 = *S; int ns = (int)s0["la"]["sty"].n(1); if (ns < 1 || ns > 3) ns = 1;
@@ -230,7 +242,41 @@ struct Engine::Impl {
         const J& s0 = *S; if (s0["mute"]["k"].n(0)) return;
         double a = s0["b"]["sc"].n(0), r = s0["b"]["screl"].n(.15) / 3, z = s0["b"]["scsub"].isNull() ? .3 : s0["b"]["scsub"].n(.3), nw = now();
         if (a > 0) { BB.sc.cancel(t); BB.sc.set(1, t, nw); BB.sc.lin(1 - a * .95, t + .006, nw); BB.sc.target(1, t + .01, r, nw); }
+        { double st = s0["st"]["sc"].n(0); if (st > 0) { SB.duck.cancel(t); SB.duck.set(1, t, nw); SB.duck.lin(1 - st * .9, t + .006, nw); SB.duck.target(1, t + .01, .07, nw); } }
         if (z > 0) { BB.subSc.cancel(t); BB.subSc.set(1, t, nw); BB.subSc.lin(1 - z * .9, t + .006, nw); BB.subSc.target(1, t + .01, r * 1.15, nw); }
+    }
+
+    // ---------------- stabs ----------------
+    void stab(double t, double vel, int pc, int q) {
+        const J& T = (*S)["st"]; std::string ty = T["typ"].s("rave"), vo = T["voic"].s("triad");
+        Stab* best = &stabs[0]; for (auto& s : stabs) { if (!s.on || t > s.stop) { best = &s; break; } if (s.stop < best->stop) best = &s; }
+        Stab& s = *best; s.on = true; s.typ = ty == "witch" ? 0 : ty == "chip" ? 1 : 2; s.start = t; s.vel = vel;
+        int third = q == 1 ? 4 : 3, base = 57 + ((pc - 9) % 12 + 12) % 12 + 12 * (int)T["oct"].n(0);
+        int iv[5]; int nn = 0;
+        if (vo == "power") { iv[0] = 0; iv[1] = 7; iv[2] = 12; nn = 3; } else if (vo == "7") { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = q == 1 ? 11 : 10; nn = 4; }
+        else if (vo == "oct") { iv[0] = 0; iv[1] = 12; nn = 2; } else { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = 12; nn = 4; }
+        s.nn = nn; for (int i = 0; i < nn; i++) { s.f[i] = mtof(base + iv[i]); for (int k = 0; k < 3; k++) s.ph[i][k] = rng.next(); }
+        double d = T["det"].n(12); s.det[0] = hzc(-d); s.det[1] = 1; s.det[2] = hzc(d);
+        double dec = std::max(.03, T["dec"].n(.3)), cut = T["cut"].n(2500), env = T["env"].n(.5), nw = now();
+        s.amp.now(0); s.amp.set(0, t, nw); s.amp.lin(vel, t + .003, nw); s.amp.target(0, t + .005, dec / 3, nw); s.stop = t + dec * 3 + .05;
+        s.cut.now(cut); s.cut.set(std::min(16000.0, cut * (1 + env * 8)), t, nw); s.cut.target(cut, t + .003, dec * .5 / 3, nw);
+        s.lp.init(BQ::LP, cut, T["res"].n(3), 0, sr); s.cc = 0;
+    }
+    inline double stabSample(Stab& s, double t) {
+        if (t < s.start) return 0;
+        double a = s.amp.at(t), c = s.cut.at(t); if ((s.cc++ & 15) == 0) s.lp.set(std::min(c, sr * .45), s.lp.q, 0);
+        double x = 0;
+        for (int i = 0; i < s.nn; i++) {
+            double f = s.f[i], v = 0;
+            if (s.typ == 1) {   // chip: pulse 25 %, square detuned, square an octave up
+                const double w[3] = {.25, .5, .5}, m[3] = {1, 1, 2}, g[3] = {.5, .35, .2};
+                for (int k = 0; k < 3; k++) { double ff = f * m[k] * (k == 1 ? s.det[2] : 1), dt = ff / sr, p = s.ph[i][k] + dt; if (p >= 1) p -= 1; s.ph[i][k] = p; double q2 = p - w[k]; if (q2 < 0) q2 += 1; v += ((p < w[k] ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * g[k]; }
+            } else {            // witch / rave: three detuned saws
+                for (int k = 0; k < 3; k++) { double ff = f * s.det[k], dt = ff / sr, p = s.ph[i][k] + dt; if (p >= 1) p -= 1; s.ph[i][k] = p; v += (2 * p - 1 - blepS(p, dt)) * .33; }
+            }
+            x += v;
+        }
+        return s.lp.run(x / std::sqrt((double)std::max(1, s.nn))) * a;
     }
 
     // ---------------- bass layers ----------------
@@ -312,10 +358,14 @@ struct Engine::Impl {
             if (s0["lb"]["pat"].s("A") == "A") lnote(2, tt, f * std::pow(2, s0["lb"]["oct"].n(0)), len, slide, vel, acc);
             bEnd = tt + len;
         }
+        { const J& T = s0["st"]; bool ton = T["on"].isNull() ? true : T["on"].n(1) != 0;
+          if (ton && !M["st"].n(0)) { std::string pn = s0["stpat"].s("off"); int val = 0;
+            if (pn == "acc") val = (BP["ac"][s].n(0) != 0 && !BP["notes"][s].s().empty()) ? 2 : 0; else val = (int)s0["sp"][s].n(0);
+            if (val) stab(std::max(now(), t), val == 2 ? 1.0 : .7, (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q); } }
         chord = ci;
     }
     int chord = 0;
-    void killAll(double t) { for (auto& l : L) { l.env.cancel(t); l.env.target(0, t, .03, now()); } }
+    void killAll(double t) { for (auto& l : L) { l.env.cancel(t); l.env.target(0, t, .03, now()); } for (auto& s : stabs) { s.amp.cancel(t); s.amp.target(0, t, .02, now()); } }
 
     // ---------------- per-sample processing ----------------
     inline double voiceSample(Voice& v, double t) {
@@ -413,12 +463,22 @@ struct Engine::Impl {
               bl = BB.space[0].run(BB.lp2[0].run(BB.lp1[0].run(bl))); br = BB.space[1].run(BB.lp2[1].run(BB.lp1[1].run(br)));
               double v = BB.vol.next(); bl *= v; br *= v;
               double mid = (bl + br) * .5, side = BB.msHp2.run(BB.msHp1.run((bl - br) * .5)); bl = mid + side; br = mid - side; }
+            // stabs
+            double sl = 0, sr2 = 0;
+            { double x = 0; bool any = false; for (auto& s : stabs) { if (!s.on) continue; if (t > s.stop) { s.on = false; continue; } any = true; x += stabSample(s, t); }
+              double vol = SB.vol.next(), rv = SB.rev.next(), dv = SB.dly.next(), w = SB.width.next(), dk = SB.duck.at(t);
+              if (any || std::fabs(SB.crH) > 1e-9) {
+                if (SB.crush > .01) { if (++SB.crP >= 1 + SB.crush * 2) { SB.crP = 0; double q = std::exp2(SB.bits - 1); SB.crH = std::round(x * q) / q; } x = SB.crH; }
+                if (SB.drv > .01) x = SB.sh.run(x * (1 + SB.drv * 2)) / (1 + SB.drv * .6);
+                x = SB.hp2.run(SB.hp1.run(x)) * dk * vol; SB.haas.push(x); double h = SB.haas.readI((int)(.009 * sr)) * w * .5;
+                sl = x + h; sr2 = x - h; rev += x * rv; dly += x * dv;
+              } else SB.haas.push(0); }
             // fx
             double rl = 0, rr = 0; if (std::fabs(rev) > 1e-7) revIdle = 0; else revIdle++; if (revIdle < (long)(sr * 4)) reverb(rev, rl, rr);
             double dout = 0; if (std::fabs(dly) > 1e-7) dlIdle = 0; else dlIdle++;
             if (dlIdle < (long)(sr * 6)) { double dt = DL.time.next(); double de = DL.d.read(dt * sr - 1); double dto = DL.tone.run(de); DL.d.push(dly + DL.sh.run(dto) * DL.fb.next()); dout = dto * .7; }
             // master
-            double ml = (db + bl + rl + dout) * .5, mr = (db + br + rr + dout) * .5;
+            double ml = (db + bl + rl + dout + sl) * .5, mr = (db + br + rr + dout + sr2) * .5;
             ml = MS.hp2[0].run(MS.hp1[0].run(ml)); mr = MS.hp2[1].run(MS.hp1[1].run(mr)); if (MS.low[0].g != 0) { ml = MS.low[0].run(ml); mr = MS.low[1].run(mr); }
             MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g;
             double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp;
