@@ -77,7 +77,7 @@ class MainActivity : Activity() {
         private val scopeBytes = ByteBuffer.allocate(2048 * 4).order(ByteOrder.LITTLE_ENDIAN)
         private var askedNotify = false
 
-        @JavascriptInterface fun audioInit(): Int = NativeAudio.init()
+        @JavascriptInterface fun audioInit(eco: Int): Int = NativeAudio.init(eco)
         @JavascriptInterface fun audioPost(cmds: String) = NativeAudio.post(cmds)
 
         @JavascriptInterface
@@ -98,7 +98,7 @@ class MainActivity : Activity() {
         fun audioStop() { NativeAudio.stop(); runOnUiThread { AudioService.stop(this@MainActivity) } }
 
         @JavascriptInterface
-        fun audioStatus(): String { val v = NativeAudio.status(); return if (v.size < 3) "{}" else "{\"step\":${v[0]},\"chord\":${v[1]},\"playing\":${v[2]}}" }
+        fun audioStatus(): String { val v = NativeAudio.status(); return if (v.size < 8) "{}" else "{\"step\":${v[0]},\"chord\":${v[1]},\"playing\":${v[2]},\"load\":${v[3]},\"peak\":${v[4]},\"xr\":${v[5]},\"rate\":${v[6]},\"buf\":${v[7]}}" }
 
         @JavascriptInterface
         fun audioScope(): String {
