@@ -384,8 +384,9 @@ struct Engine::Impl {
         if (!any && std::fabs(mix) < 1e-12) { y.ch[0].push(0); y.ch[1].push(0); oL = oR = 0; return; }
         double x = y.hp2.run(y.hp1.run(mix)) * y.duck.at(t) * vol;
         y.chPh += .45 / sr; if (y.chPh >= 1) y.chPh -= 1; double sn = fsin(y.chPh);
-        y.ch[0].push(x); y.ch[1].push(x); double c0 = y.ch[0].read((.012 + .003 * sn) * sr), c1 = y.ch[1].read((.018 - .004 * sn) * sr);
-        double dryG = 1 - y.far * .8; oL = (x * (1 - chg * .3) + c0 * chg) * dryG; oR = (x * (1 - chg * .3) + c1 * chg) * dryG; synRev += x * (rv + y.far * 1.2); synDly += x * dv;
+        y.ch[0].push(x); y.ch[1].push(x); double c0 = y.ch[0].read((.011 + .005 * sn) * sr), c1 = y.ch[1].read((.019 - .006 * sn) * sr);
+        // chorus: the two delayed copies go to opposite sides and the dry part shrinks as it rises, so a high setting is really wide
+        double dryG = 1 - y.far * .8, dg = 1 - chg * .55; oL = (x * dg + c0 * chg * 1.1) * dryG; oR = (x * dg + c1 * chg * 1.1) * dryG; synRev += x * (rv + y.far * 1.2); synDly += x * dv;
     }
     double synRev = 0, synDly = 0;
 
@@ -448,7 +449,7 @@ struct Engine::Impl {
     }
     static double subF(double f) { return f > 100 ? f / 2 : f; }   // reference tracks keep the bass at 50–90 Hz, so only really high notes fold down
     // the sub layer's pitch: default only folds high notes down; "oct" -1 always plays an octave under the bass line
-    double subOf(double f) { return (*S)["ls"]["oct"].n(0) < 0 ? (f / 2 >= 45 ? f / 2 : f) : subF(f); }
+    double subOf(double f) { double o = (*S)["ls"]["oct"].n(0); return o < 0 ? (f / 2 >= 45 ? f / 2 : f) : o > 0 ? f : subF(f); }
     int lowRoot(int pc, double lo) { for (int m = 12; m < 72; m++) if (m % 12 == pc && mtof(m) >= lo) return m; return 36 + pc; }
     static double noteOff(char c, int q) { return c == '3' ? (q == 1 ? 4 : 3) : c == 'O' ? 12 : c == '5' ? 7 : c == 'L' ? -12 : 0; }
     void layStep2(int id, const J& BX, int s, double t, int off0, int q, int oct) {
@@ -554,8 +555,11 @@ struct Engine::Impl {
         case 1: { // 808 grit layer: two saturation stages (asymmetric, then soft) and a 2-pole low-pass that follows the note,
             // so it growls in the 100–800 Hz range without the fizz on top; a slow wobble of that filter keeps it alive
             double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = p * 2; p2 -= std::floor(p2);
-            double x = fsin(p) + shape * .3 * fsin(p2);
-            double g = 1 + drive * 10, gn = 1.3, y = x > 0 ? ftanh(x * g) / ftanh(g) : ftanh(x * gn) / ftanh(gn); y = ftanh(y * 1.4);
+            // a second, detuned sine beats against the first (the dirty, unstable body of the reference basses); the input is
+            // shifted before the clipper, so the hard top and the soft bottom have different widths: strong 2nd harmonic
+            double dt3 = f * hzc(uni + l.dr[2] * 8) / sr, p3 = l.p[3] + dt3; if (p3 >= 1) p3 -= 1; l.p[3] = p3;
+            double x = (fsin(p) + shape * .3 * fsin(p2) + (uni > .5 ? .6 * fsin(p3) : 0)) / (uni > .5 ? 1.4 : 1) + shape * .3;
+            double g = 1 + drive * 10, gn = 1.3, y = x > 0 ? ftanh(x * g) / ftanh(g) : ftanh(x * gn) / ftanh(gn) * .7; y = ftanh(y * 1.4);
             l.lfo += .35 / sr; if (l.lfo >= 1) l.lfo -= 1;
             if ((l.cnt++ & 7) == 0) { double fl = std::max(250.0, std::min(fc, f * (5 + drive * 10) * (1 + mov * .3 * fsin(l.lfo)))); l.G = std::tan(PI * std::min(fl, sr * .42) / sr); }
             double gg = l.G, k = 1.2, a1 = 1 / (1 + gg * (gg + k)), a2 = gg * a1, a3 = gg * a2;
