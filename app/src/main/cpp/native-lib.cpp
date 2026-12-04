@@ -61,6 +61,7 @@ public:
     bool start() {
         std::lock_guard<std::mutex> g(mx);
         if (!engine) return false;
+        warm = 8; peak.store(0);
         if (!stream && !openStream()) return false;
         wantRun = true;
         return stream->requestStart() == oboe::Result::OK;
@@ -81,7 +82,7 @@ public:
     int rate = 48000;
 
     // how much of each callback's time the engine uses (1 = all of it), smoothed and peak
-    std::atomic<float> load{0}, peak{0}; PerfHint hint;
+    std::atomic<float> load{0}, peak{0}; std::atomic<int> warm{8}; PerfHint hint;
     int xruns() { std::lock_guard<std::mutex> g(mx); if (!stream) return 0; auto r = stream->getXRunCount(); return r ? r.value() : -1; }
     int bufFrames() { std::lock_guard<std::mutex> g(mx); return stream ? stream->getBufferSizeInFrames() : 0; }
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* data, int32_t n) override {
@@ -108,7 +109,10 @@ public:
         }
         { double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), l = el * rate / std::max(1, n);
           hint.onCallback((int64_t)(el * 1e9), (int64_t)(1e9 * n / std::max(1, rate)));
-          load.store((float)(load.load() * .97 + l * .03)); peak.store((float)std::max(peak.load() * .9995, l)); }
+          // skip the first callbacks after a start (stream warm-up); the peak fades with a 3 s time constant whatever the callback size
+          if (warm > 0) warm--; else {
+            double k = 1.0 - std::exp(-(double)n / std::max(1, rate) / 3.0);
+            load.store((float)(load.load() * .97 + l * .03)); peak.store((float)std::max(peak.load() * (1.0 - k), l)); } }
         return oboe::DataCallbackResult::Continue;
     }
     // headphones pulled, Bluetooth switched: reopen on the new device at the same rate and carry on

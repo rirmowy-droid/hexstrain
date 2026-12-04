@@ -426,7 +426,7 @@ const MODES={
 };
 const merge=(d,s)=>{for(const k in s){if(k==='n')continue;if(s[k]&&typeof s[k]==='object'&&!Array.isArray(s[k])&&d[k])Object.assign(d[k],s[k]);else d[k]=s[k]}};
 const loadPreset=id=>{const keep={ui:S.ui,mute:S.mute,key:S.key,simple:S.simple,cprogs:S.cprogs,eco:S.eco};merge(S,JSON.parse(JSON.stringify(DEF)));merge(S,PRE[id]);Object.assign(S,keep)};
-const loadMode=(m,vi)=>{const M=MODES[m],V=M.vars[vi];loadPreset(V[0]);merge(S,JSON.parse(JSON.stringify(M.base)));merge(S,JSON.parse(JSON.stringify(V[2])));S.pm=m;S.pv=vi;refArt=M.art;S.ui.ref=M.art};;
+const loadMode=(m,vi)=>{const M=MODES[m],V=M.vars[vi],keep=JSON.parse(JSON.stringify(S.mute||{}));loadPreset(V[0]);merge(S,JSON.parse(JSON.stringify(M.base)));merge(S,JSON.parse(JSON.stringify(V[2])));S.pm=m;S.pv=vi;refArt=M.art;S.ui.ref=M.art;S.mute=Object.assign(S.mute||{},keep);if(NATIVE)S.mute.v=1};;
 
 const DT=[['tube','Lampa (parzyste harmoniczne)'],['tanh','Taśma (miękki)'],['pedal','Kostka (DS-1)'],['fold','Wavefolder']];
 const EQL={k:['Dół 60 Hz','Punch 150 Hz','Klik 4 kHz'],s:['Dół 200 Hz','Środek 1 kHz','Góra 6 kHz'],c:['Dół 250 Hz','Klaps 3,2 kHz','Góra 9 kHz'],h:['Dół 400 Hz','Środek 3 kHz','Góra 10 kHz']};
@@ -890,7 +890,7 @@ function renderTransport(){$('#bpm').value=S.bpm;$('#key').innerHTML=NOTE.map((n
  let sel='';const ALL=PROGS.concat(S.cprogs.length?[['Twoje progresje',S.cprogs.map(p=>[p,'własna'])]]:[]);let h=ALL.map(([g,items])=>`<optgroup label="${g}">`+items.map(([p,dsc])=>{if(p===S.prog)sel=p;return`<option value="${p}">${p} · ${parseProg(p).map(c=>chordName(S.key,c)).join(' ')} (${dsc})</option>`}).join('')+'</optgroup>').join('');if(!sel){h=`<option value="${S.prog}">${S.prog} · ${parseProg(S.prog).map(c=>chordName(S.key,c)).join(' ')} (bieżąca)</option>`+h;sel=S.prog}$('#progSel').innerHTML=h;$('#progSel').value=sel;
  $('#dpatSel').innerHTML=Object.keys(DP).map(k=>`<option value="${k}"${k===S.dpat?' selected':''}>${DP[k].n}</option>`).join('');
  $('#bpatSel').innerHTML=Object.keys(BP).map(k=>`<option value="${k}"${k===S.bpat?' selected':''}>${BP[k].n}</option>`).join('');
- $('#mutes').innerHTML=[['k','Stopa'],['s','Werbel'],['c','Klaps'],['h','Hi-hat'],['b','Bas'],['st','Staby'],['pd','Pad'],['ld','Lead'],['v','Głos']].map(([k,l])=>`<button data-mute="${k}" class="${S.mute[k]?'off':''}" aria-pressed="${!S.mute[k]}">${l}</button>`).join('');
+ $('#mutes').innerHTML=[['k','Stopa'],['s','Werbel'],['c','Klaps'],['h','Hi-hat'],['b','Bas'],['st','Staby'],['pd','Pad'],['ld','Lead'],['v','Głos']].filter(([k])=>!(NATIVE&&k==='v')).map(([k,l])=>`<button data-mute="${k}" class="${S.mute[k]?'off':''}" aria-pressed="${!S.mute[k]}">${l}</button>`).join('');
  $('#swingCtl').innerHTML=ctl('g',DEFS['g.swing'])+HUM.map(d=>ctl('g',d)).join('')}
 function renderModes(){const m=S.pm;$('#modes').innerHTML=Object.keys(MODES).map(k=>`<button class="mode${k===m?' on':''}" data-mode="${k}">${MODES[k].n}</button>`).join('');$('#presets').innerHTML=m?MODES[m].vars.map((v,i)=>`<button class="btn${i===S.pv?' hot':''}" data-var="${i}">${v[1]}</button>`).join(''):'<span class="muted">Wybierz tryb produkcji.</span>';$('#modeSub').textContent=m?MODES[m].sub:'';const mi=$('#modeInfo');if(mi)mi.innerHTML=m?`<h3>Tryb ${MODES[m].n}: metoda produkcji</h3><ul class="why">${MODES[m].info.map(x=>`<li>${x}</li>`).join('')}</ul>`:''}
 function renderPresets(){renderModes();
