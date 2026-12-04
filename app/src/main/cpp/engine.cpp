@@ -29,7 +29,7 @@ Meter MET[20]; const char* METN[20] = {"kick","bass_postchar","clap","hat","drum
 static inline double mtof(double m) { return 440 * std::pow(2, (m - 69) / 12); }
 static inline double hzc(double c) { return std::exp2(c * (1.0 / 1200)); }
 // gain staging: how hard each bus hits its clipper, and the master's headroom before glue, clip and limiter
-static const double BTRIM = .6, DTRIM = .75, MTRIM = .26, CTRIM = .35, BOUT = .55;
+static const double BTRIM = .6, DTRIM = .75, MTRIM = .32, CTRIM = .35, BOUT = .55;
 static inline double orD(double v, double d) { return v != 0 ? v : d; }   // JS `x || d`
 
 // ---------------------------------------------------------------- drum voices
