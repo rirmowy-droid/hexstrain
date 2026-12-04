@@ -10,6 +10,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <dlfcn.h>
+#include <unistd.h>
 #include "engine.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "HexStrain", __VA_ARGS__)
@@ -18,6 +20,28 @@
 namespace {
 
 using hex::Engine;
+
+
+// Android 13+ performance hints (ADPF): the audio thread reports how long each callback took, so the system keeps
+// the CPU fast enough for it instead of letting it slow down to save power. Loaded at run time (older phones skip it).
+struct PerfHint {
+    typedef void* (*GetMgr)(); typedef void* (*Create)(void*, const int32_t*, size_t, int64_t); typedef int (*Report)(void*, int64_t); typedef int (*Target)(void*, int64_t);
+    GetMgr getMgr = nullptr; Create create = nullptr; Report report = nullptr; Target target = nullptr; void* session = nullptr; bool tried = false; int64_t lastTarget = 0;
+    void onCallback(int64_t workNs, int64_t periodNs) {
+        if (!tried) {
+            tried = true;
+            if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
+                getMgr = (GetMgr)dlsym(lib, "APerformanceHint_getManager"); create = (Create)dlsym(lib, "APerformanceHint_createSession");
+                report = (Report)dlsym(lib, "APerformanceHint_reportActualWorkDuration"); target = (Target)dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
+                if (getMgr && create && report) { void* m = getMgr(); int32_t tid = (int32_t)gettid(); if (m) session = create(m, &tid, 1, periodNs); lastTarget = periodNs; }
+                LOGI("performance hint session: %s", session ? "on" : "off");
+            }
+        }
+        if (!session) return;
+        if (target && std::llabs(periodNs - lastTarget) > periodNs / 8) { target(session, periodNs); lastTarget = periodNs; }
+        report(session, workNs);
+    }
+};
 
 class Player : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
 public:
@@ -57,7 +81,7 @@ public:
     int rate = 48000;
 
     // how much of each callback's time the engine uses (1 = all of it), smoothed and peak
-    std::atomic<float> load{0}, peak{0};
+    std::atomic<float> load{0}, peak{0}; PerfHint hint;
     int xruns() { std::lock_guard<std::mutex> g(mx); if (!stream) return 0; auto r = stream->getXRunCount(); return r ? r.value() : -1; }
     int bufFrames() { std::lock_guard<std::mutex> g(mx); return stream ? stream->getBufferSizeInFrames() : 0; }
     oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* data, int32_t n) override {
@@ -83,6 +107,7 @@ public:
             done += m;
         }
         { double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), l = el * rate / std::max(1, n);
+          hint.onCallback((int64_t)(el * 1e9), (int64_t)(1e9 * n / std::max(1, rate)));
           load.store((float)(load.load() * .97 + l * .03)); peak.store((float)std::max(peak.load() * .9995, l)); }
         return oboe::DataCallbackResult::Continue;
     }
@@ -106,8 +131,7 @@ private:
             // the normal path allows a few thousand frames of slack, and a drum machine does not need 10 ms latency
             ->setPerformanceMode(oboe::PerformanceMode::None)
             ->setBufferCapacityInFrames(8192)
-            // tell Android how busy the audio thread is (ADPF), so it keeps the CPU fast enough instead of saving power
-            ->setPerformanceHintEnabled(true)
+
             ->setSharingMode(oboe::SharingMode::Shared)
             ->setUsage(oboe::Usage::Media)
             ->setContentType(oboe::ContentType::Music)
