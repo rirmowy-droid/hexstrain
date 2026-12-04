@@ -11,12 +11,21 @@ namespace hex {
 
 constexpr double PI = 3.14159265358979323846, TAU = 2 * PI;
 
+// fast approximations (accurate to well under 0.01 dB where it matters), so the phone keeps up
+inline double ftanh(double x) { if (x > 4.97) return 1; if (x < -4.97) return -1; double x2 = x * x; return x * (135135 + x2 * (17325 + x2 * (378 + x2))) / (135135 + x2 * (62370 + x2 * (3150 + 28 * x2))); }
+struct SinTab { float t[4097]; SinTab() { for (int i = 0; i <= 4096; i++) t[i] = (float)std::sin(TAU * i / 4096); } };
+inline double fsin(double ph) {   // ph in cycles
+    static const SinTab T; ph -= std::floor(ph); double p = ph * 4096; int i = (int)p; double f = p - i; return T.t[i] + (T.t[i + 1] - T.t[i]) * f; }
+inline double fexp2(double x) { return std::exp2(x); }
+inline double fdb(double x) { return x > 1e-12 ? 6.020599913279624 * std::log2(x) : -1000; }       // 20·log10
+inline double flin(double d) { return std::exp2(d * 0.16609640474436813); }                        // 10^(d/20)
+
 struct Rng { uint32_t s = 0x9E3779B9u; double next() { s = s * 1664525u + 1013904223u; return s / 4294967296.0; } double bi() { return next() * 2 - 1; } };
 
 // ---------- AudioParam timeline (setValueAtTime, linear/exponential ramps, setTargetAtTime, cancel) ----------
 struct Param {
     enum { SET, LIN, EXP, TGT };
-    struct Ev { int type; double t, v, tau, sv; bool on; };
+    struct Ev { int type; double t, v, tau, sv; bool on; double k = 0; };
     double val = 0, lastT = 0, lastV = 0;
     std::vector<Ev> ev;
     Param(double v = 0) : val(v), lastV(v) { ev.reserve(16); }
@@ -29,7 +38,8 @@ struct Param {
     void set(double v, double t, double now) { add({SET, t, v, 0, 0, false}, now); }
     void lin(double v, double t, double now) { add({LIN, t, v, 0, 0, false}, now); }
     void exp(double v, double t, double now) { add({EXP, t, v, 0, 0, false}, now); }
-    void target(double v, double t, double tau, double now) { add({TGT, t, v, std::max(1e-5, tau), 0, false}, now); }
+    double sr = 48000;
+    void target(double v, double t, double tau, double now) { Ev e{TGT, t, v, std::max(1e-5, tau), 0, false}; e.k = std::exp(-1 / (e.tau * sr)); add(e, now); }
     // removes everything scheduled at or after t; a target that already started keeps running
     void cancel(double t) { ev.erase(std::remove_if(ev.begin(), ev.end(), [&](const Ev& e) { return e.t >= t && !(e.type == TGT && e.on); }), ev.end()); }
     void now(double v) { ev.clear(); val = lastV = v; }
@@ -47,12 +57,9 @@ struct Param {
             }
             // target
             if (e.t > t) break;
-            if (!e.on) { e.on = true; e.sv = val; }
-            if (ev.size() > 1 && ev[1].t <= t) {
-                double te = ev[1].t; val = e.v + (e.sv - e.v) * std::exp(-(te - e.t) / e.tau); lastT = te; lastV = val;
-                ev.erase(ev.begin()); continue;
-            }
-            val = e.v + (e.sv - e.v) * std::exp(-(t - e.t) / e.tau);
+            if (!e.on) { e.on = true; e.sv = val; val = e.v + (e.sv - e.v) * std::exp(-(t - e.t) / e.tau); }
+            else val = e.v + (val - e.v) * e.k;                       // one sample further along the curve
+            if (ev.size() > 1 && ev[1].t <= t) { lastT = ev[1].t; lastV = val; ev.erase(ev.begin()); continue; }
             break;
         }
         return val;
@@ -97,7 +104,9 @@ enum Shape { SH_LIN, SH_TANH, SH_TUBE, SH_PEDAL, SH_FOLD, SH_CLIP, SH_STAIR };
 inline int shapeOf(const std::string& s) { return s == "tube" ? SH_TUBE : s == "pedal" ? SH_PEDAL : s == "fold" ? SH_FOLD : SH_TANH; }
 struct Shaper {
     int type = SH_LIN; double v = 0, k = 1, tk = 1, bb = 0, n0 = 0, nm = 1, g = 1;
-    void set(int ty, double amt) {
+    int tabType = -1; double tabV = -1; float tab[4097];
+    void set(int ty, double amt) { setCurve(ty, amt); if (type != SH_LIN && type != SH_STAIR && (type != tabType || v != tabV)) { tabType = type; tabV = v; for (int i = 0; i <= 4096; i++) tab[i] = (float)calc(i / 2048.0 - 1); } }
+    void setCurve(int ty, double amt) {
         if (ty == SH_STAIR) { type = ty; v = std::round(amt * 2) / 2; k = std::pow(2, v - 1); return; }
         v = std::round(amt * 50) / 50; type = (ty != SH_CLIP && v < .02) ? SH_LIN : ty;
         if (type == SH_TANH) { k = 1 + v * v * 14; tk = std::tanh(k); }
@@ -108,7 +117,10 @@ struct Shaper {
     }
     inline double run(double x) const {
         if (type == SH_LIN) return x < -1 ? -1 : x > 1 ? 1 : x;
-        x = x < -1 ? -1 : x > 1 ? 1 : x;
+        if (type == SH_STAIR) { x = x < -1 ? -1 : x > 1 ? 1 : x; return std::round(x * k) / k; }
+        x = x < -1 ? -1 : x > 1 ? 1 : x; double p = (x + 1) * 2048; int i = (int)p; if (i >= 4096) return tab[4096]; double f = p - i; return tab[i] + (tab[i + 1] - tab[i]) * f;
+    }
+    double calc(double x) const {
         switch (type) {
         case SH_TANH: return std::tanh(k * x) / tk;
         case SH_TUBE: return (std::tanh(k * (x + bb)) - n0) / nm;
@@ -129,9 +141,9 @@ struct Comp {
     double kA = 0, kB = 0, kC = 0, kD = 0, kE = 0, satRelFrames = 120, attFrames = 144;
     double detAvg = 0, cGain = 1, maxAtt = -1, envRate = 1, scaledDesired = 1; int div = 0;
     std::vector<double> dl[2]; int pdLen = 0, w = 0;
-    static double toDb(double x) { return x > 0 ? 20 * std::log10(x) : -1000; }
-    static double toLin(double d) { return std::pow(10, d / 20); }
-    double kneeCurve(double x, double k) const { return x < linThr ? x : linThr + (1 - std::exp(-k * (x - linThr))) / k; }
+    static double toDb(double x) { return fdb(x); }
+    static double toLin(double d) { return flin(d); }
+    double kneeCurve(double x, double k) const { return x < linThr ? x : linThr + (1 - std::exp2(-1.4426950408889634 * k * (x - linThr))) / k; }
     double saturate(double x, double k) const { if (x < kneeThr) return kneeCurve(x, k); double yDb = ykneeThrDb + slope * (toDb(x) - kneeThrDb); return toLin(yDb); }
     double slopeAt(double x, double k) const { if (x < linThr) return 1; double x2 = x * 1.001; return (toDb(kneeCurve(x2, k)) - toDb(kneeCurve(x, k))) / (toDb(x2) - toDb(x)); }
     void init(double rate) { sr = rate; pdLen = (int)std::round(.006 * sr); for (auto& d : dl) d.assign(1024, 0); w = 0; update(); }
@@ -185,6 +197,7 @@ struct Delay {
     std::vector<double> b; int w = 0, n = 1;
     void init(int len) { n = 1; while (n < len + 4) n <<= 1; b.assign(n, 0); w = 0; }
     inline void push(double x) { b[w] = x; w = (w + 1) & (n - 1); }
+    inline double readI(int d) const { return b[(w - 1 - d) & (n - 1)]; }
     inline double read(double d) const { double p = w - 1 - d; while (p < 0) p += n; int i = (int)p; double f = p - i; return b[i & (n - 1)] * (1 - f) + b[(i + 1) & (n - 1)] * f; }
 };
 

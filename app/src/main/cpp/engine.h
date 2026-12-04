@@ -21,10 +21,12 @@ public:
     void render(float* L, float* R, int n);   // audio thread
     Status status() const { Status s; s.step = stepNow.load(); s.chord = chordNow.load(); s.playing = playingFlag.load(); return s; }
     double rate() const { return sr; }
+    void freeRetired() { for (auto& r : retired) delete r.exchange(nullptr); }
     struct Impl; Impl* p;
 private:
     double sr;
-    std::atomic<State*> pending{nullptr}, retired{nullptr};
+    // the audio thread never frees memory: old states wait here and the next post() frees them
+    std::atomic<State*> pending{nullptr}, retired[8];
     std::atomic<int> playReq{0}, stepNow{0}, chordNow{0}, playingFlag{0};
 };
 

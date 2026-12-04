@@ -2,11 +2,25 @@
 // envelopes, shaper curves and routing, so the app sounds like the page, without the browser's limits.
 #include "engine.h"
 #include <cstring>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#include <pmmintrin.h>
+#endif
+
+// very quiet decaying tails turn into "denormal" numbers, which some processors handle hundreds of times slower;
+// flushing them to zero keeps the audio thread's load steady
+static inline void denormalsOff() {
+#if defined(__x86_64__) || defined(__i386__)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON); _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#elif defined(__aarch64__)
+    uint64_t fpcr; __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr)); __asm__ __volatile__("msr fpcr, %0" :: "r"(fpcr | (1ull << 24)));
+#endif
+}
 
 namespace hex {
 
 static inline double mtof(double m) { return 440 * std::pow(2, (m - 69) / 12); }
-static inline double hzc(double c) { return std::pow(2, c / 1200); }
+static inline double hzc(double c) { return std::exp2(c * (1.0 / 1200)); }
 static inline double orD(double v, double d) { return v != 0 ? v : d; }   // JS `x || d`
 
 // ---------------------------------------------------------------- drum voices
@@ -15,8 +29,9 @@ struct Voice {
     int kind = NONE, dest = 0;          // dest: 0 kick, 1 snare, 2 clap, 3 hat
     double start = 0, stop = 0, ph = 0, amp = 0, f0 = 0, pingQ = 1;
     bool first = true, freqAuto = false, useHp = false, useSh = false, chokeable = false;
-    Param freq, gain; BQ f1; BQ hp; Shaper sh; double metal = 0, mph[6] = {0}, mf[6] = {0};
+    Param freq, gain; BQ f1; BQ hp; double metal = 0, mph[6] = {0}, mf[6] = {0};
     // reuse without freeing the parameter timelines (no allocation on the audio thread)
+    void setRate(double r) { freq.sr = gain.sr = r; }
     void reset() { kind = NONE; dest = 0; start = stop = ph = amp = f0 = 0; pingQ = 1; first = true; freqAuto = useHp = useSh = chokeable = false; freq.now(0); gain.now(0); f1.reset(); hp.reset(); metal = 0; }
 };
 
@@ -53,10 +68,11 @@ struct Engine::Impl {
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
     struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; } MS;
-    double sd = .125;
+    double sd = .125; Shaper k2sh;
 
     explicit Impl(double rate) : sr(rate) {
-        vs.resize(72);
+        k2sh.set(SH_CLIP, .8); vs.resize(72); for (auto& v : vs) v.setRate(sr);
+        BB.sc.sr = BB.subSc.sr = sr;
         for (auto& s : str) { s.vol.init(1, sr); s.rev.init(0, sr); s.dly.init(0, sr); s.ny.init(0, sr); initPar(s.par); initClip(s.clip); }
         const double EQF[4][3] = {{60, 150, 4000}, {200, 1000, 6000}, {250, 3200, 9000}, {400, 3000, 10000}};
         for (int i = 0; i < 4; i++) { str[i].lo.init(BQ::LS, EQF[i][0], 1, 0, sr); str[i].mi.init(BQ::PK, EQF[i][1], 1, 0, sr); str[i].hi.init(BQ::HS, EQF[i][2], 1, 0, sr); }
@@ -82,7 +98,7 @@ struct Engine::Impl {
     void setClip(Clip& c, double v) { c.sh.set(SH_CLIP, v); c.post.tgt = 2 / (1 + v * .9); }
     inline double runClip(Clip& c, double x) { return c.sh.run(x * .5) * c.post.next(); }
     void initLayer(Layer& l, int algo) {
-        l.algo = algo; l.reset();
+        l.algo = algo; l.reset(); l.freq.sr = l.cut.sr = l.syn.sr = l.env.sr = sr;
         for (Smooth* s : {&l.drive, &l.reso, &l.uni, &l.shape, &l.crush, &l.mov, &l.vol, &l.chG}) s->init(0, sr);
         l.drive.init(.4, sr); l.reso.init(.2, sr); l.uni.init(12, sr); l.shape.init(.5, sr); l.mov.init(.3, sr);
         l.hp.init(BQ::HP, 30, .7, 0, sr); for (auto& d : l.chD) d.init((int)(sr * .05));
@@ -174,7 +190,7 @@ struct Engine::Impl {
         double click = K["click"].n(0); if (click > 0) { Voice* o = alloc(); o->kind = Voice::NOISE; o->start = t; o->stop = t + .04; o->f1.init(BQ::BP, K["cf"].n(4000), .8, 0, sr);
             o->gain.set(v * click * 1.3, t, now()); o->gain.target(0, t + .001, .004, now()); }
         double k2 = K["k2"].n(0); if (k2 > 0 && (curStep == 0 || curStep == 8)) { Voice* o = alloc(); o->kind = Voice::TRI; o->start = t; o->stop = t + .25; double kf = K["k2f"].n(120);
-            o->freq.set(kf * 2.4, t, now()); o->freq.exp(kf, t + .025, now()); o->useHp = true; o->hp.init(BQ::HP, 260, .7, 0, sr); o->useSh = true; o->sh.set(SH_CLIP, .8);
+            o->freq.set(kf * 2.4, t, now()); o->freq.exp(kf, t + .025, now()); o->useHp = true; o->hp.init(BQ::HP, 260, .7, 0, sr); o->useSh = true;
             o->gain.set(v * k2, t, now()); o->gain.target(0, t + .004, .03, now()); }
         duck(t);
     }
@@ -304,13 +320,13 @@ struct Engine::Impl {
         if (t < v.start) return 0;
         double g = v.gain.at(t), x = 0;
         switch (v.kind) {
-        case Voice::SINE: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = std::sin(TAU * v.ph) * g; break; }
-        case Voice::TRI: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = (1 - 4 * std::fabs(v.ph - .5)); if (v.useHp) x = v.hp.run(x); if (v.useSh) x = v.sh.run(x); x *= g; break; }
-        case Voice::PING: { if (v.freqAuto && ((int)(t * sr) & 7) == 0) v.f1.set(v.freq.at(t), v.pingQ, 0); double in = v.first ? v.amp : 0; v.first = false; x = v.f1.run(in); break; }
+        case Voice::SINE: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = fsin(v.ph) * g; break; }
+        case Voice::TRI: { double f = v.freq.at(t); v.ph += f / sr; if (v.ph >= 1) v.ph -= 1; x = (1 - 4 * std::fabs(v.ph - .5)); if (v.useHp) x = v.hp.run(x); if (v.useSh) x = k2sh.run(x); x *= g; break; }
+        case Voice::PING: { if (v.freqAuto && ((int)(t * sr) & 31) == 0) v.f1.set(v.freq.at(t), v.pingQ, 0); double in = v.first ? v.amp : 0; v.first = false; x = v.f1.run(in); break; }
         case Voice::NOISE: { x = v.f1.run(rng.bi()) * g; break; }
         case Voice::HAT: { double m = 0; if (v.metal > 0) { for (int i = 0; i < 6; i++) { v.mph[i] += v.mf[i] / sr; if (v.mph[i] >= 1) v.mph[i] -= 1; m += v.mph[i] < .5 ? 1 : -1; } m *= v.metal * .18; }
             if (v.metal < 1) m += rng.bi() * (1 - v.metal) * .9; x = v.hp.run(m) * g; break; }
-        case Voice::BURST: { v.ph += v.f0 / sr; x = std::sin(TAU * v.ph) * v.amp; break; }
+        case Voice::BURST: { v.ph += v.f0 / sr; x = fsin(v.ph) * v.amp; break; }
         }
         return x;
     }
@@ -322,33 +338,33 @@ struct Engine::Impl {
         auto saw = [&](int i, double ff) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; return 2 * p - 1 - blep(p, dt); };
         auto pul = [&](int i, double ff, double w) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; double q = p - w; if (q < 0) q += 1; return (p < w ? 1 : -1) + blep(p, dt) - blep(q, dt); };
         auto tri = [&](int i, double ff) { double dt = ff / sr, p = l.p[i] + dt; if (p >= 1) p -= 1; l.p[i] = p; return 1 - 4 * std::fabs(p - .5); };
-        auto ladder = [&](double x, double fcc) { if ((l.cnt++ & 7) == 0) { double g = std::tan(PI * std::min(fcc, sr * .42) / sr); l.G = g / (1 + g); } double u = std::tanh(x * pre - k * l.y);
+        auto ladder = [&](double x, double fcc) { if ((l.cnt++ & 7) == 0) { double g = std::tan(PI * std::min(fcc, sr * .42) / sr); l.G = g / (1 + g); } double u = ftanh(x * pre - k * l.y);
             for (int j = 0; j < 4; j++) { double vv = (u - l.s[j]) * l.G, y = vv + l.s[j]; l.s[j] = y + vv; u = y; } l.y = u; return u * comp; };
-        if ((l.cnt & 127) == 0) for (int i = 0; i < 3; i++) l.dr[i] = l.dr[i] * std::pow(.9995, 128.0 / 128) + l.rng.bi() * .01;
+        if ((l.cnt & 127) == 0) for (int i = 0; i < 3; i++) l.dr[i] = l.dr[i] * .9995 + l.rng.bi() * .01;
         double v = 0;
         switch (l.algo) {
         case 0: case 1: { double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = l.p[1] + dt * 2.002; if (p2 >= 1) p2 -= 1; l.p[1] = p2;
-            double x = std::sin(TAU * p) + shape * .45 * std::sin(TAU * p2) + mov * .5 * tri(2, f * .999); x /= 1 + shape * .3 + mov * .35;
-            double g = l.algo == 1 ? 1 + drive * 14 : 1 + drive * 5; v = std::tanh(x * g) / std::tanh(g);
+            double x = fsin(p) + shape * .45 * fsin(p2) + mov * .5 * tri(2, f * .999); x /= 1 + shape * .3 + mov * .35;
+            double g = l.algo == 1 ? 1 + drive * 14 : 1 + drive * 5; v = ftanh(x * g) / ftanh(g);
             if (l.algo == 1) { l.lp += (v - l.lp) * std::min(1.0, fc * TAU / sr); v = l.lp; } l.cnt++; break; }
-        case 2: { l.lfo += (.07 + mov * .5) / sr; if (l.lfo >= 1) l.lfo -= 1; double m = std::sin(TAU * l.lfo), c1 = uni * (1 + .3 * m) + l.dr[0] * 20, c2 = -uni * (1 - .3 * m) + l.dr[1] * 20;
+        case 2: { l.lfo += (.07 + mov * .5) / sr; if (l.lfo >= 1) l.lfo -= 1; double m = fsin(l.lfo), c1 = uni * (1 + .3 * m) + l.dr[0] * 20, c2 = -uni * (1 - .3 * m) + l.dr[1] * 20;
             v = (saw(0, f) + saw(1, f * hzc(c1)) + saw(2, f * hzc(c2)) * .9) * .3; v = ladder(v, fc * (1 + mov * .35 * m)); break; }
         case 3: v = (saw(0, f) * .55 + saw(1, f * hzc(uni + l.dr[0] * 10)) * .45 + tri(2, f * .5) * shape * .9) * .42; v = ladder(v, fc); break;
-        case 4: { l.lfo += (2 + mov * 9) / sr; if (l.lfo >= 1) l.lfo -= 1; double w = .5 + .4 * std::sin(TAU * l.lfo);
+        case 4: { l.lfo += (2 + mov * 9) / sr; if (l.lfo >= 1) l.lfo -= 1; double w = .5 + .4 * fsin(l.lfo);
             double x = pul(0, f, w) * .5 + pul(1, f * hzc(uni), .5) * .3 + saw(2, f * hzc(-uni)) * .3;
-            int ds = 1 + (int)std::floor(crush * 7); if (++l.hc >= ds) { l.hc = 0; double qq = std::pow(2, 16 - crush * 12); l.hold = std::round(x * qq) / qq; } x = l.hold;
+            int ds = 1 + (int)std::floor(crush * 7); if (++l.hc >= ds) { l.hc = 0; double qq = std::exp2(16 - crush * 12); l.hold = std::round(x * qq) / qq; } x = l.hold;
             x *= 1 + drive * 18; x = x > .9 ? .9 : x < -.6 ? -.6 : x; x -= .15; v = ladder(x * .8, fc); break; }
         case 5: { double rr = r2 + .001, dt = f / sr, p = l.p[0] + dt; bool wr = p >= 1; if (wr) p -= 1; l.p[0] = p; double ps = l.sp + dt * rr, corr = 0;
             if (wr) { double b = 2 * (ps - std::floor(ps)) - 1; ps = p * rr; double af = 2 * (ps - std::floor(ps)) - 1; corr = (af - b) * .5 * blep(p, dt); } if (ps >= 1) ps -= std::floor(ps); l.sp = ps;
             double sy = 2 * ps - 1 - blep(ps, std::min(.5, dt * rr)) - corr; v = (sy * .5 + saw(1, f * hzc(uni)) * .3 + pul(2, f * .5, .5) * shape * .45) * .6; v = ladder(v, fc); break; }
         default: { l.lfo2 += f * (.12 + shape * .5) / sr; if (l.lfo2 >= 1) l.lfo2 -= 1; double cents = -(l.lfo2 * 2 - 1) * mov * 60;
             double dt3 = f * .5 / sr, p3 = l.p[2] + dt3; if (p3 >= 1) p3 -= 1; l.p[2] = p3;
-            v = pul(0, f * hzc(cents), .5) * .45 + pul(1, f * hzc(uni + cents), .5) * .3 + std::sin(TAU * p3) * crush * .6; v = ladder(v, fc); }
+            v = pul(0, f * hzc(cents), .5) * .45 + pul(1, f * hzc(uni + cents), .5) * .3 + fsin(p3) * crush * .6; v = ladder(v, fc); }
         }
         double y = v - l.dcx + .9995 * l.dc; l.dcx = v; l.dc = y;
         double h = l.hp.run(y * e), oL = h, oR = h;
         if (chg > 1e-4) {
-            l.chPh += l.chRate / sr; if (l.chPh >= 1) l.chPh -= 1; double sn = std::sin(TAU * l.chPh);
+            l.chPh += l.chRate / sr; if (l.chPh >= 1) l.chPh -= 1; double sn = fsin(l.chPh);
             l.chD[0].push(h); l.chD[1].push(h);
             double d0 = l.chD[0].read((.011 + .002 * sn) * sr), d1 = l.chD[1].read((.016 + .004 * sn) * sr), gl, gr, gl2, gr2;
             panGains(-.75, gl, gr); panGains(.75, gl2, gr2); oL += (d0 * gl + d1 * gl2) * chg; oR += (d0 * gr + d1 * gr2) * chg;
@@ -356,15 +372,15 @@ struct Engine::Impl {
         outL = oL * vol; outR = oR * vol; return 0;
     }
     inline void reverb(double in, double& oL, double& oR) {
-        RV.pre.push(in); double x = RV.preD > 0 ? RV.pre.read(RV.preD) : in;
+        RV.pre.push(in); double x = RV.preD > 0 ? RV.pre.readI((int)RV.preD) : in;
         RV.inLp += (x - RV.inLp) * RV.inA; x = RV.inLp;
-        for (int i = 0; i < 4; i++) { double z = RV.ap[i].read(RV.apL[i] - 1), y = z - .7 * x; RV.ap[i].push(x + .7 * y); x = y; }
-        double yv[8], sum = 0; for (int i = 0; i < 8; i++) { yv[i] = RV.line[i].read(RV.len[i] - 1); sum += yv[i]; }
+        for (int i = 0; i < 4; i++) { double z = RV.ap[i].readI(RV.apL[i] - 1), y = z - .7 * x; RV.ap[i].push(x + .7 * y); x = y; }
+        double yv[8], sum = 0; for (int i = 0; i < 8; i++) { yv[i] = RV.line[i].readI(RV.len[i] - 1); sum += yv[i]; }
         double h = sum * .25;
         for (int i = 0; i < 8; i++) { double v = yv[i] - h; RV.lpS[i] += (v - RV.lpS[i]) * (1 - RV.damp); RV.line[i].push(RV.lpS[i] * RV.g[i] + x * ((i & 1) ? .5 : -.5)); }
         double l = (yv[0] + yv[2] + yv[4] + yv[6]) * .35, r = (yv[1] + yv[3] + yv[5] + yv[7]) * .35;
         l = RV.tone[0].run(l); r = RV.tone[1].run(r);
-        RV.haas[0].push(l); RV.haas[1].push(r); oL = RV.haas[0].read(.003 * sr) * .8; oR = RV.haas[1].read(.017 * sr) * .8;
+        RV.haas[0].push(l); RV.haas[1].push(r); oL = RV.haas[0].readI((int)(.003 * sr)) * .8; oR = RV.haas[1].readI((int)(.017 * sr)) * .8;
     }
 
     void render(float* outL, float* outR, int frames, Engine* E) {
@@ -378,7 +394,7 @@ struct Engine::Impl {
             for (auto& s : str) { double x = runPar(s.par, s.in); x = runClip(s.clip, x); x = s.hi.run(s.mi.run(s.lo.run(x))); x *= s.vol.next(); db += x; rev += x * s.rev.next(); dly += x * s.dly.next(); ny += x * s.ny.next(); }
             // drum bus
             { double mix = DB.crMix.next(); double x = db;
-              if (mix > .001) { if (++DB.crP >= DB.down) { DB.crP = 0; double q = std::pow(2, DB.bits - 1); DB.crH = std::round(x * q) / q; } x = x * (1 - mix * .85) + DB.crH * mix; }
+              if (mix > .001) { if (++DB.crP >= DB.down) { DB.crP = 0; double q = std::exp2(DB.bits - 1); DB.crH = std::round(x * q) / q; } x = x * (1 - mix * .85) + DB.crH * mix; }
               x = DB.mlp.run(x); x = runPar(DB.par, x); x = DB.glue.run1(x) * DB.mk.next();
               double nyx = DB.nyC.run1(ny) * 2.2; x = runClip(DB.clip, x + nyx); db = x * DB.vol.next(); }
             // bass layers → bass bus
@@ -389,7 +405,7 @@ struct Engine::Impl {
               double cp = BB.clip.post.next(); bl = BB.clip.sh.run(bl * .5) * cp; br = BB.clip.sh.run(br * .5) * cp;
               double chp = BB.chPost.next(); bl = BB.chSat.run(bl) * chp; br = BB.chSat.run(br) * chp;
               bl = BB.bump[0].run(bl); br = BB.bump[1].run(br);
-              double wg = BB.wowG.next(); BB.wowPh += .55 / sr; if (BB.wowPh >= 1) BB.wowPh -= 1; double wd = (.004 + wg * std::sin(TAU * BB.wowPh)) * sr;
+              double wg = BB.wowG.next(); BB.wowPh += .55 / sr; if (BB.wowPh >= 1) BB.wowPh -= 1; double wd = (.004 + wg * fsin(BB.wowPh)) * sr;
               BB.wow[0].push(bl); BB.wow[1].push(br); if (wg > 1e-7) { bl = BB.wow[0].read(wd); br = BB.wow[1].read(wd); } else { bl = BB.wow[0].read(.004 * sr); br = BB.wow[1].read(.004 * sr); }
               bl = BB.space[0].run(BB.lp2[0].run(BB.lp1[0].run(bl))); br = BB.space[1].run(BB.lp2[1].run(BB.lp1[1].run(br)));
               double v = BB.vol.next(); bl *= v; br *= v;
@@ -404,7 +420,7 @@ struct Engine::Impl {
             double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp;
             double chp = MS.chPost.next(); ml = MS.chSat.run(ml) * chp; mr = MS.chSat.run(mr) * chp;
             ml = MS.bump[0].run(ml); mr = MS.bump[1].run(mr);
-            { double wg = MS.wowG.next(); MS.wowPh += .5 / sr; if (MS.wowPh >= 1) MS.wowPh -= 1; double wd = (.004 + wg * std::sin(TAU * MS.wowPh)) * sr; MS.wow[0].push(ml); MS.wow[1].push(mr); ml = MS.wow[0].read(wd); mr = MS.wow[1].read(wd); }
+            { double wg = MS.wowG.next(); MS.wowPh += .5 / sr; if (MS.wowPh >= 1) MS.wowPh -= 1; double wd = (.004 + wg * fsin(MS.wowPh)) * sr; MS.wow[0].push(ml); MS.wow[1].push(mr); ml = MS.wow[0].read(wd); mr = MS.wow[1].read(wd); }
             MS.lim.run(ml, mr); double o = MS.out.next();
             ml *= o; mr *= o;
             outL[i] = (float)std::max(-1.0, std::min(1.0, ml)); outR[i] = (float)std::max(-1.0, std::min(1.0, mr));
@@ -413,22 +429,24 @@ struct Engine::Impl {
     }
 };
 
-Engine::Engine(double sampleRate) : p(new Impl(sampleRate)), sr(sampleRate) {}
-Engine::~Engine() { delete p; delete pending.exchange(nullptr); delete retired.exchange(nullptr); }
+Engine::Engine(double sampleRate) : p(new Impl(sampleRate)), sr(sampleRate) { for (auto& r : retired) r.store(nullptr); }
+Engine::~Engine() { delete p; delete pending.exchange(nullptr); freeRetired(); }
 
 void Engine::post(const std::string& line) {
     if (line.compare(0, 6, "STATE ") == 0) {
         auto* s = new State(); s->j = JP(line.substr(6)).parse();
-        delete pending.exchange(s); delete retired.exchange(nullptr);
+        freeRetired(); State* old = pending.exchange(s); delete old;
     } else if (line == "PLAY") playReq.store(1);
     else if (line == "STOP") playReq.store(2);
 }
 
 void Engine::render(float* L, float* R, int n) {
+    denormalsOff();
     if (State* s = pending.exchange(nullptr)) {
         State* old = p->st.release(); p->st.reset(s); p->S = &p->st->j;
         p->sd = 60.0 / std::max(30.0, p->st->j["bpm"].n(120)) / 4;
-        p->applyAll(); if (State* prev = retired.exchange(old)) delete prev;
+        p->applyAll();
+        if (old) { bool parked = false; for (auto& r : retired) { State* expect = nullptr; if (r.compare_exchange_strong(expect, old)) { parked = true; break; } } if (!parked) delete old; }
     }
     int r = playReq.exchange(0);
     if (r == 1 && p->S) { p->playing = true; p->step = 0; p->bEnd = 0; p->nextT = p->now() + .06; playingFlag.store(1); }

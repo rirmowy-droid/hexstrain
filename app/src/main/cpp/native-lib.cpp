@@ -103,7 +103,7 @@ private:
         oboe::Result r = b.openStream(stream);
         if (r != oboe::Result::OK) { LOGE("openStream failed: %s", oboe::convertToText(r)); stream.reset(); return false; }
         // a few bursts of buffer: a drum machine does not need the lowest latency, and this keeps it glitch-free
-        stream->setBufferSizeInFrames(std::min(stream->getBufferCapacityInFrames(), stream->getFramesPerBurst() * 4));
+        stream->setBufferSizeInFrames(std::min(stream->getBufferCapacityInFrames(), std::max(stream->getFramesPerBurst() * 8, 1024)));
         return true;
     }
     void closeStream() { if (stream) { stream->stop(); stream->close(); stream.reset(); } }
