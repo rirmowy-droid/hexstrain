@@ -65,7 +65,7 @@ static inline double blepS(double t, double dt) { if (t < dt) { t /= dt; return 
 
 // ---------------------------------------------------------------- pad / lead synthesizer (one engine, two instances)
 // models: 0 super (7 detuned saws), 1 analog (2 saws + square an octave down), 2 pwm (two PWM pulses, Juno strings),
-//         3 chip (pulse + square, stepped), 4 sync (hard-synced saw + saw)
+//         3 chip (pulse + square, stepped), 4 sync (hard-synced saw + saw), 5 bell (2-operator FM pluck, inharmonic shimmer)
 struct SynVoice {
     bool on = false; double start = 0, stop = 0, ph[8] = {0}, sp = 0, s[4] = {0, 0, 0, 0}, y = 0, G = .1, hold = 0; int cc = 0, hc = 0;
     Param freq{220}, amp{0}, cut{1000}; double base = 1000;
@@ -74,9 +74,9 @@ struct Synth {
     int model = 0; bool lead = false; std::vector<SynVoice> v; double lfo = 0, vibPh = 0, sr = 48000;
     Smooth vol, rev, dly, chG, drive, reso, det, shape, mov, crush; BQ hp1, hp2; Delay ch[2]; double chPh = 0; Param duck{1};
     double rat[8] = {1, 1, 1, 1, 1, 1, 1, 1}, ratDet = -1, vibR = 1; int rc = 0;
-    double cutBase = 2000, envAmt = .3, att = .01, dec = .3, sus = .8, rel = .3, glide = 0, srat = 2; int lastStep = -1;
+    double cutBase = 2000, envAmt = .3, att = .01, dec = .3, sus = .8, rel = .3, glide = 0, srat = 2, far = 0; int lastStep = -1, stack = 0; bool poly = false; int rr = 0;
     void init(double rate, bool isLead) {
-        sr = rate; lead = isLead; v.resize(isLead ? 2 : 8); for (auto& x : v) { x.freq.sr = x.amp.sr = x.cut.sr = sr; }
+        sr = rate; lead = isLead; v.resize(isLead ? 6 : 8); for (auto& x : v) { x.freq.sr = x.amp.sr = x.cut.sr = sr; }
         for (Smooth* s : {&vol, &rev, &dly, &chG, &drive, &reso, &det, &shape, &mov, &crush}) s->init(0, sr);
         hp1.init(BQ::HP, 120, .541, 0, sr); hp2.init(BQ::HP, 120, 1.307, 0, sr); for (auto& d : ch) d.init((int)(sr * .05)); duck.sr = sr;
     }
@@ -282,13 +282,13 @@ struct Engine::Impl {
     }
 
     // ---------------- pad and lead ----------------
-    static int modelOf(const std::string& m) { return m == "analog" ? 1 : m == "pwm" ? 2 : m == "chip" ? 3 : m == "sync" ? 4 : 0; }
+    static int modelOf(const std::string& m) { return m == "analog" ? 1 : m == "pwm" ? 2 : m == "chip" ? 3 : m == "sync" ? 4 : m == "bell" ? 5 : 0; }
     void applySyn(Synth& y, const J& P) {
         y.model = modelOf(P["model"].s("super")); y.vol.tgt = (P["on"].isNull() || P["on"].n(1)) ? P["vol"].n(.5) : 0;
         y.rev.tgt = P["rev"].n(.3); y.dly.tgt = P["dly"].n(0); y.chG.tgt = P["ch"].n(.4); y.drive.tgt = P["drive"].n(.2); y.reso.tgt = P["res"].n(.2);
         y.det.tgt = P["det"].n(12); y.shape.tgt = P["shape"].n(.5); y.mov.tgt = P["mov"].n(.2); y.crush.tgt = P["crush"].n(0);
         y.cutBase = P["cut"].n(2000); y.envAmt = P["env"].n(.3); y.att = std::max(.001, P["att"].n(.01)); y.dec = std::max(.01, P["dec"].n(.3)); y.sus = P["sus"].isNull() ? .8 : P["sus"].n(.8);
-        y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2);
+        y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2); y.far = P["far"].n(0); y.stack = (int)P["stack"].n(0); y.poly = y.model == 5 || P["poly"].n(0) != 0;
         double hp = P["hp"].n(120); if (!y.lead) hp = std::max(hp, 220.0); y.hp1.setIf(hp, .541, 0); y.hp2.setIf(hp, 1.307, 0);
     }
     void synNote(Synth& y, SynVoice& v, double t, double f, double len, double vel, bool legato) {
@@ -332,8 +332,14 @@ struct Engine::Impl {
         int d = 1; while (d < 16 && lp[(idx + d) % 16].s() == "~") d++;
         double len = d * stepLen * (d > 1 ? 1 : P["gate"].isNull() ? .8 : P["gate"].n(.8));
         int base = 69 + ((pc - 9) % 12 + 12) % 12 + 12 * (int)P["oct"].n(0);
-        SynVoice& v = LD.v[0]; bool legato = LD.glide > .001 && v.on && t < v.stop - LD.rel * 3.5;
-        synNote(LD, v, t, mtof(base + dgr), len, 1, legato);
+        if (LD.poly) {   // plucks and bells: each note on its own voice, so the tails ring under the next notes
+            SynVoice* best = &LD.v[0]; for (auto& v : LD.v) { if (!v.on || t >= v.stop) { best = &v; break; } if (v.start < best->start) best = &v; }
+            best->on = false; synNote(LD, *best, t, mtof(base + dgr), len, 1, false); return;
+        }
+        // mono lead, optionally stacked: an octave below, or an octave below plus a fifth, each on its own (detuned) voice
+        static const int ST[3] = {0, -12, 7}; int nst = 1 + std::min(2, std::max(0, LD.stack));
+        for (int k = 0; k < nst; k++) { SynVoice& v = LD.v[k]; bool legato = LD.glide > .001 && v.on && t < v.stop - LD.rel * 3.5;
+            synNote(LD, v, t, mtof(base + dgr + ST[k]) * (k ? hzc(k == 1 ? 4 : -5) : 1), len, k ? .7 : 1, legato); }
     }
     inline void synSample(Synth& y, double t, double& oL, double& oR) {
         double drive = y.drive.next(), reso = y.reso.next(), det = y.det.next(), shape = y.shape.next(), mov = y.mov.next(), crush = y.crush.next(), vol = y.vol.next(), rv = y.rev.next(), dv = y.dly.next(), chg = y.chG.next();
@@ -356,6 +362,12 @@ struct Engine::Impl {
                     for (int i = 0; i < 2; i++) { double w = .5 + (.2 + shape * .25) * fsin(v.ph[6] + i * .37), dt = f * y.rat[i ? 2 : 1] / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; double q2 = p - w; if (q2 < 0) q2 += 1; x += ((p < w ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * .45; } break; }
             case 3: { const double w[2] = {.25, .5}; for (int i = 0; i < 2; i++) { double dt = f * (i ? 2 * y.rat[2] : 1) / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; double q2 = p - w[i]; if (q2 < 0) q2 += 1; x += ((p < w[i] ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * (i ? .25 : .55); }
                     int ds = 1 + (int)(crush * 6); if (++v.hc >= ds) { v.hc = 0; double qq = std::exp2(12 - crush * 8); v.hold = std::round(x * qq) / qq; } x = v.hold; break; }
+            case 5: { // FM bell: the modulator's depth falls fast (bright strike, then a clean ringing tone); a quiet inharmonic partial adds the metal
+                double age = t - v.start, idx = (.6 + shape * 5) * std::exp(-age / (.03 + y.dec * .25)) + .25 + shape * .3;
+                double dtm = f * y.srat / sr, pm = v.ph[1] + dtm; if (pm >= 1) pm -= 1; v.ph[1] = pm;
+                double dt = f / sr, p = v.ph[0] + dt; if (p >= 1) p -= 1; v.ph[0] = p; double pp = p + idx * fsin(pm) * .159; pp -= std::floor(pp);
+                double dts = f * 5.42 / sr, ps = v.ph[2] + dts; if (ps >= 1) ps -= 1; v.ph[2] = ps;
+                x = fsin(pp) * .8 + fsin(ps) * .22 * std::exp(-age * 7); break; }
             default: { double r2 = y.srat * (1 + shape * (1 - std::min(1.0, (t - v.start) * 3))), dt = f / sr, p = v.ph[0] + dt; bool wr = p >= 1; if (wr) p -= 1; v.ph[0] = p;
                     double ps = v.sp + dt * r2; if (wr) ps = p * r2; ps -= std::floor(ps); v.sp = ps; x = (2 * ps - 1) * .55;
                     double dt2 = f * y.rat[2] / sr, p2 = v.ph[1] + dt2; if (p2 >= 1) p2 -= 1; v.ph[1] = p2; x += (2 * p2 - 1 - blepS(p2, dt2)) * .35; }
@@ -368,7 +380,7 @@ struct Engine::Impl {
         double x = y.hp2.run(y.hp1.run(mix)) * y.duck.at(t) * vol;
         y.chPh += .45 / sr; if (y.chPh >= 1) y.chPh -= 1; double sn = fsin(y.chPh);
         y.ch[0].push(x); y.ch[1].push(x); double c0 = y.ch[0].read((.012 + .003 * sn) * sr), c1 = y.ch[1].read((.018 - .004 * sn) * sr);
-        oL = x * (1 - chg * .3) + c0 * chg; oR = x * (1 - chg * .3) + c1 * chg; synRev += x * rv; synDly += x * dv;
+        double dryG = 1 - y.far * .8; oL = (x * (1 - chg * .3) + c0 * chg) * dryG; oR = (x * (1 - chg * .3) + c1 * chg) * dryG; synRev += x * (rv + y.far * 1.2); synDly += x * dv;
     }
     double synRev = 0, synDly = 0;
 
@@ -523,12 +535,25 @@ struct Engine::Impl {
         if ((l.cnt & 127) == 0) for (int i = 0; i < 3; i++) l.dr[i] = l.dr[i] * .9995 + l.rng.bi() * .01;
         double v = 0;
         switch (l.algo) {
-        case 0: case 1: { double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = l.p[1] + dt * 2.002; if (p2 >= 1) p2 -= 1; l.p[1] = p2;
-            double x = fsin(p) + shape * .45 * fsin(p2) + mov * .5 * tri(2, f * .999); x /= 1 + shape * .3 + mov * .35;
-            double g = l.algo == 1 ? 1 + drive * 14 : 1 + drive * 5; v = ftanh(x * g) / ftanh(g);
-            if (l.algo == 1) { l.lp += (v - l.lp) * std::min(1.0, fc * TAU / sr); v = l.lp; } l.cnt++; break; }
+        case 0: { // 808 / sub: a sine with a little 2nd harmonic, driven asymmetrically so the distortion adds warm even
+            // harmonics (audible on small speakers) instead of the hollow, "plastic" odd ones of a symmetric clipper
+            double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = p * 2; p2 -= std::floor(p2);
+            double x = (fsin(p) + shape * .35 * fsin(p2)) / (1 + shape * .2);
+            double g = 1 + drive * 4, gn = 1 + drive * .6; v = x > 0 ? ftanh(x * g) / ftanh(g) : ftanh(x * gn) / ftanh(gn);
+            l.lp += (v - l.lp) * std::min(1.0, std::min(fc, f * 10 + 200) * TAU / sr); v = l.lp; l.cnt++; break; }
+        case 1: { // 808 grit layer: two saturation stages (asymmetric, then soft) and a 2-pole low-pass that follows the note,
+            // so it growls in the 100–800 Hz range without the fizz on top; a slow wobble of that filter keeps it alive
+            double dt = f / sr, p = l.p[0] + dt; if (p >= 1) p -= 1; l.p[0] = p; double p2 = p * 2; p2 -= std::floor(p2);
+            double x = fsin(p) + shape * .3 * fsin(p2);
+            double g = 1 + drive * 10, gn = 1.3, y = x > 0 ? ftanh(x * g) / ftanh(g) : ftanh(x * gn) / ftanh(gn); y = ftanh(y * 1.4);
+            l.lfo += .35 / sr; if (l.lfo >= 1) l.lfo -= 1;
+            if ((l.cnt++ & 7) == 0) { double fl = std::max(250.0, std::min(fc, f * (5 + drive * 10) * (1 + mov * .3 * fsin(l.lfo)))); l.G = std::tan(PI * std::min(fl, sr * .42) / sr); }
+            double gg = l.G, k = 1.2, a1 = 1 / (1 + gg * (gg + k)), a2 = gg * a1, a3 = gg * a2;
+            double v3 = y - l.s[1], v1 = a1 * l.s[0] + a2 * v3, v2 = l.s[1] + a2 * l.s[0] + a3 * v3; l.s[0] = 2 * v1 - l.s[0]; l.s[1] = 2 * v2 - l.s[1];
+            v = v2 * .85; break; }
         case 2: { l.lfo += (.07 + mov * .5) / sr; if (l.lfo >= 1) l.lfo -= 1; double m = fsin(l.lfo), c1 = uni * (1 + .3 * m) + l.dr[0] * 20, c2 = -uni * (1 - .3 * m) + l.dr[1] * 20;
-            v = (saw(0, f) + saw(1, f * hzc(c1)) + saw(2, f * hzc(c2)) * .9) * .3; v = ladder(v, fc * (1 + mov * .35 * m)); break; }
+            double c3 = uni * .5 * (1 - .4 * m) + l.dr[2] * 20;
+            v = (saw(0, f) + saw(1, f * hzc(c1)) + saw(2, f * hzc(c2)) * .9 + saw(3, f * hzc(-c3)) * .8) * .26; v = ladder(v, fc * (1 + mov * .35 * m)); break; }
         case 3: v = (saw(0, f) * .55 + saw(1, f * hzc(uni + l.dr[0] * 10)) * .45 + tri(2, f * .5) * shape * .9) * .42; v = ladder(v, fc); break;
         case 4: { l.lfo += (2 + mov * 9) / sr; if (l.lfo >= 1) l.lfo -= 1; double w = .5 + .4 * fsin(l.lfo);
             double x = pul(0, f, w) * .5 + pul(1, f * hzc(uni), .5) * .3 + saw(2, f * hzc(-uni)) * .3;
