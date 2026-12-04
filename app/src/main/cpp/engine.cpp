@@ -310,12 +310,15 @@ struct Engine::Impl {
     }
     // the lead: a melody of chord/scale degrees from its grid ('~' holds the previous note)
     static int degree(char c, int q) { switch (c) { case '1': return 0; case '2': return 2; case '3': return q == 1 ? 4 : 3; case '4': return 5; case '5': return 7; case '6': return q == 1 ? 9 : 8; case '7': return q == 1 ? 11 : 10; case '8': return 12; } return -99; }
-    void leadStep(int s, double t, int pc, int q) {
+    void leadStep(int s, long long bar, double t, int pc, int q) {
         const J& s0 = *S; const J& P = s0["ld"]; if (!(P["on"].isNull() || P["on"].n(1)) || s0["mute"]["ld"].n(0)) return;
-        const J& lp = s0["lp"]; std::string c = lp[s].s(); if (c.empty() || c == "." || c == "~") return;
+        // "half": the 16 steps of the melody spread over two bars, one step every eighth note
+        bool half = P["half"].n(0) != 0; int idx = s; double stepLen = sd;
+        if (half) { if (s % 2) return; idx = (int)(((bar % 2) * 16 + s) / 2); stepLen = sd * 2; }
+        const J& lp = s0["lp"]; std::string c = lp[idx].s(); if (c.empty() || c == "." || c == "~") return;
         int dgr = degree(c[0], q); if (dgr == -99) return;
-        int d = 1; while (d < 16 && lp[(s + d) % 16].s() == "~") d++;
-        double len = d * sd * (d > 1 ? 1 : P["gate"].isNull() ? .8 : P["gate"].n(.8));
+        int d = 1; while (d < 16 && lp[(idx + d) % 16].s() == "~") d++;
+        double len = d * stepLen * (d > 1 ? 1 : P["gate"].isNull() ? .8 : P["gate"].n(.8));
         int base = 69 + ((pc - 9) % 12 + 12) % 12 + 12 * (int)P["oct"].n(0);
         SynVoice& v = LD.v[0]; bool legato = LD.glide > .001 && v.on && t < v.stop - LD.rel * 3.5;
         synNote(LD, v, t, mtof(base + dgr), len, 1, legato);
@@ -470,7 +473,7 @@ struct Engine::Impl {
             bEnd = tt + len;
         }
         padStep(s, bar, t, ci, (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q, bpc);
-        leadStep(s, std::max(now(), t), (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q);
+        leadStep(s, bar, std::max(now(), t), (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q);
         { const J& T = s0["st"]; bool ton = T["on"].isNull() ? true : T["on"].n(1) != 0;
           if (ton && !M["st"].n(0)) { std::string pn = s0["stpat"].s("off"); int val = 0;
             if (pn == "acc") val = (BP["ac"][s].n(0) != 0 && !BP["notes"][s].s().empty()) ? 2 : 0; else val = (int)s0["sp"][s].n(0);
