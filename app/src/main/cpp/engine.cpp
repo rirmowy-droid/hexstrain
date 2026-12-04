@@ -54,6 +54,25 @@ struct Stab {
 };
 static inline double blepS(double t, double dt) { if (t < dt) { t /= dt; return t + t - t * t - 1; } if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; } return 0.0; }
 
+// ---------------------------------------------------------------- pad / lead synthesizer (one engine, two instances)
+// models: 0 super (7 detuned saws), 1 analog (2 saws + square an octave down), 2 pwm (two PWM pulses, Juno strings),
+//         3 chip (pulse + square, stepped), 4 sync (hard-synced saw + saw)
+struct SynVoice {
+    bool on = false; double start = 0, stop = 0, ph[8] = {0}, sp = 0, s[4] = {0, 0, 0, 0}, y = 0, G = .1, hold = 0; int cc = 0, hc = 0;
+    Param freq{220}, amp{0}, cut{1000}; double base = 1000;
+};
+struct Synth {
+    int model = 0; bool lead = false; std::vector<SynVoice> v; double lfo = 0, vibPh = 0, sr = 48000;
+    Smooth vol, rev, dly, chG, drive, reso, det, shape, mov, crush; BQ hp1, hp2; Delay ch[2]; double chPh = 0; Param duck{1};
+    double rat[8] = {1, 1, 1, 1, 1, 1, 1, 1}, ratDet = -1, vibR = 1; int rc = 0;
+    double cutBase = 2000, envAmt = .3, att = .01, dec = .3, sus = .8, rel = .3, glide = 0, srat = 2; int lastStep = -1;
+    void init(double rate, bool isLead) {
+        sr = rate; lead = isLead; v.resize(isLead ? 2 : 8); for (auto& x : v) { x.freq.sr = x.amp.sr = x.cut.sr = sr; }
+        for (Smooth* s : {&vol, &rev, &dly, &chG, &drive, &reso, &det, &shape, &mov, &crush}) s->init(0, sr);
+        hp1.init(BQ::HP, 120, .541, 0, sr); hp2.init(BQ::HP, 120, 1.307, 0, sr); for (auto& d : ch) d.init((int)(sr * .05)); duck.sr = sr;
+    }
+};
+
 // ---------------------------------------------------------------- mixer strip
 struct Par { Shaper sh; BQ tone; Smooth wet, dry; int ty = SH_TANH; double v = 0; };
 struct Clip { Shaper sh; Smooth post; };
@@ -71,6 +90,7 @@ struct Engine::Impl {
     struct { double in = 0, ny = 0; double crP = 0, crH = 0; Smooth crMix, mlpF; BQ mlp; Par par; Comp glue; Smooth mk; Comp nyC; Clip clip; Smooth vol; double bits = 12, down = 1; } DB;
     struct { Param sc{1}, subSc{1}; Comp comp; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; BQ lp1[2], lp2[2], space[2]; Smooth vol; BQ msHp1, msHp2; double tone = 3200; } BB;
     Layer L[3]; int sty = 0; double lastF[3] = {0, 0, 0};
+    Synth PD, LD; double padEnd = 0; int padChord = -1;
     std::vector<Stab> stabs; struct { Param duck{1}; BQ hp1, hp2; Smooth vol, rev, dly, width; Shaper sh; double drv = 0, bits = 16, crush = 0, crP = 0, crH = 0; Delay haas; } SB;
     // fx
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
@@ -79,6 +99,7 @@ struct Engine::Impl {
     double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
 
     explicit Impl(double rate) : sr(rate) {
+        PD.init(sr, false); LD.init(sr, true);
         stabs.resize(12); for (auto& s : stabs) { s.amp.sr = s.cut.sr = sr; } SB.duck.sr = sr; SB.hp1.init(BQ::HP, 150, .541, 0, sr); SB.hp2.init(BQ::HP, 150, 1.307, 0, sr);
         SB.vol.init(0, sr); SB.rev.init(0, sr); SB.dly.init(0, sr); SB.width.init(.5, sr); SB.haas.init((int)(sr * .02)); SB.sh.set(SH_TANH, 0);
         k2sh.set(SH_CLIP, .8); act.reserve(80); vs.resize(72); for (auto& v : vs) v.setRate(sr);
@@ -158,6 +179,7 @@ struct Engine::Impl {
         applyLayers();
         { const J& T = s0["st"]; SB.vol.tgt = T["on"].isNull() || T["on"].n(1) ? T["vol"].n(.6) : 0; SB.rev.tgt = T["rev"].n(.3); SB.dly.tgt = T["dly"].n(0); SB.width.tgt = T["width"].n(.5);
           SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
+        applySyn(PD, s0["pd"]); applySyn(LD, s0["ld"]);
     }
     void applyLayers() {
         const J& s0 = *S; int ns = (int)s0["la"]["sty"].n(1); if (ns < 1 || ns > 3) ns = 1;
@@ -242,9 +264,98 @@ struct Engine::Impl {
         const J& s0 = *S; if (s0["mute"]["k"].n(0)) return;
         double a = s0["b"]["sc"].n(0), r = s0["b"]["screl"].n(.15) / 3, z = s0["b"]["scsub"].isNull() ? .3 : s0["b"]["scsub"].n(.3), nw = now();
         if (a > 0) { BB.sc.cancel(t); BB.sc.set(1, t, nw); BB.sc.lin(1 - a * .95, t + .006, nw); BB.sc.target(1, t + .01, r, nw); }
+        for (Synth* y : {&PD, &LD}) { double a = s0[y == &PD ? "pd" : "ld"]["sc"].n(0); if (a > 0) { y->duck.cancel(t); y->duck.set(1, t, nw); y->duck.lin(1 - a * .9, t + .006, nw); y->duck.target(1, t + .01, .12, nw); } }
         { double st = s0["st"]["sc"].n(0); if (st > 0) { SB.duck.cancel(t); SB.duck.set(1, t, nw); SB.duck.lin(1 - st * .9, t + .006, nw); SB.duck.target(1, t + .01, .07, nw); } }
         if (z > 0) { BB.subSc.cancel(t); BB.subSc.set(1, t, nw); BB.subSc.lin(1 - z * .9, t + .006, nw); BB.subSc.target(1, t + .01, r * 1.15, nw); }
     }
+
+    // ---------------- pad and lead ----------------
+    static int modelOf(const std::string& m) { return m == "analog" ? 1 : m == "pwm" ? 2 : m == "chip" ? 3 : m == "sync" ? 4 : 0; }
+    void applySyn(Synth& y, const J& P) {
+        y.model = modelOf(P["model"].s("super")); y.vol.tgt = (P["on"].isNull() || P["on"].n(1)) ? P["vol"].n(.5) : 0;
+        y.rev.tgt = P["rev"].n(.3); y.dly.tgt = P["dly"].n(0); y.chG.tgt = P["ch"].n(.4); y.drive.tgt = P["drive"].n(.2); y.reso.tgt = P["res"].n(.2);
+        y.det.tgt = P["det"].n(12); y.shape.tgt = P["shape"].n(.5); y.mov.tgt = P["mov"].n(.2); y.crush.tgt = P["crush"].n(0);
+        y.cutBase = P["cut"].n(2000); y.envAmt = P["env"].n(.3); y.att = std::max(.001, P["att"].n(.01)); y.dec = std::max(.01, P["dec"].n(.3)); y.sus = P["sus"].isNull() ? .8 : P["sus"].n(.8);
+        y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2);
+        double hp = P["hp"].n(120); y.hp1.setIf(hp, .541, 0); y.hp2.setIf(hp, 1.307, 0);
+    }
+    void synNote(Synth& y, SynVoice& v, double t, double f, double len, double vel, bool legato) {
+        double nw = now(); bool was = v.on && t < v.stop;
+        if (legato && y.glide > .001 && v.on && t < v.stop) { v.freq.cancel(t); v.freq.set(v.freq.val, t, nw); v.freq.exp(f, t + y.glide, nw); }
+        else { v.freq.cancel(t); v.freq.set(f, t, nw); }
+        double base = std::min(14000.0, y.cutBase * std::pow(f / 261.6, .5)), pk = std::min(16000.0, base * (1 + y.envAmt * 6)); v.base = base;
+        if (legato && v.on && t < v.stop) { v.amp.cancel(t); v.amp.target(vel * y.sus, t, .01, nw); }   // tied note: keep sounding, no new attack
+        else {
+            v.cut.cancel(t); v.cut.set(pk, t, nw); v.cut.target(base, t + y.att, y.dec / 3, nw);
+            v.amp.cancel(t); v.amp.target(0, t, .002, nw); v.amp.lin(vel, t + y.att, nw); v.amp.target(vel * y.sus, t + y.att, y.dec / 3, nw);
+            if (!v.on) for (double& p : v.ph) p = rng.next();
+        }
+        v.amp.target(0, t + len, y.rel / 3, nw); v.stop = t + len + y.rel * 4 + .05; v.on = true; if (!was) v.start = t;
+    }
+    // the pad: whole chord, held until the chord changes (or retriggered every bar / on off-beat eighths)
+    void padStep(int s, long long bar, double t, int ci, int pc, int q, int bpc) {
+        const J& P = (*S)["pd"]; if (!(P["on"].isNull() || P["on"].n(1)) || (*S)["mute"]["pd"].n(0)) return;
+        std::string ry = P["ry"].s("held"); bool trig = false; double len = 0;
+        if (ry == "off8") { if (s % 4 == 2) { trig = true; len = sd * 1.6; } }
+        else if (ry == "bar") { if (s == 0) { trig = true; len = sd * 16 - .02; } }
+        else if (s == 0 && (bar % bpc == 0 || ci != padChord)) { trig = true; len = sd * 16 * bpc - .02; }
+        if (!trig) return; padChord = ci;
+        std::string vo = P["voic"].s("triad"); int third = q == 1 ? 4 : 3, base = 57 + ((pc - 9) % 12 + 12) % 12 + 12 * (int)P["oct"].n(0); int iv[5], nn;
+        if (vo == "open") { iv[0] = -12; iv[1] = 7; iv[2] = third + 12; iv[3] = 12; nn = 4; } else if (vo == "7") { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = q == 1 ? 11 : 10; nn = 4; }
+        else { iv[0] = 0; iv[1] = third; iv[2] = 7; iv[3] = 12; nn = 4; }
+        // release the previous chord, start the new one on free voices
+        for (auto& v : PD.v) if (v.on && v.stop > t + PD.rel * 4) { v.amp.cancel(t); v.amp.target(0, t, PD.rel / 3, now()); v.stop = t + PD.rel * 4 + .05; }
+        for (int i = 0; i < nn; i++) { SynVoice* best = &PD.v[0]; for (auto& v : PD.v) { if (!v.on || t >= v.stop) { best = &v; break; } if (v.stop < best->stop) best = &v; }
+            best->on = false; synNote(PD, *best, t, mtof(base + iv[i]), len, .8, false); }
+    }
+    // the lead: a melody of chord/scale degrees from its grid ('~' holds the previous note)
+    static int degree(char c, int q) { switch (c) { case '1': return 0; case '2': return 2; case '3': return q == 1 ? 4 : 3; case '4': return 5; case '5': return 7; case '6': return q == 1 ? 9 : 8; case '7': return q == 1 ? 11 : 10; case '8': return 12; } return -99; }
+    void leadStep(int s, double t, int pc, int q) {
+        const J& s0 = *S; const J& P = s0["ld"]; if (!(P["on"].isNull() || P["on"].n(1)) || s0["mute"]["ld"].n(0)) return;
+        const J& lp = s0["lp"]; std::string c = lp[s].s(); if (c.empty() || c == "." || c == "~") return;
+        int dgr = degree(c[0], q); if (dgr == -99) return;
+        int d = 1; while (d < 16 && lp[(s + d) % 16].s() == "~") d++;
+        double len = d * sd * (d > 1 ? 1 : P["gate"].isNull() ? .8 : P["gate"].n(.8));
+        int base = 69 + ((pc - 9) % 12 + 12) % 12 + 12 * (int)P["oct"].n(0);
+        SynVoice& v = LD.v[0]; bool legato = LD.glide > .001 && v.on && t < v.stop - LD.rel * 3.5;
+        synNote(LD, v, t, mtof(base + dgr), len, 1, legato);
+    }
+    inline void synSample(Synth& y, double t, double& oL, double& oR) {
+        double drive = y.drive.next(), reso = y.reso.next(), det = y.det.next(), shape = y.shape.next(), mov = y.mov.next(), crush = y.crush.next(), vol = y.vol.next(), rv = y.rev.next(), dv = y.dly.next(), chg = y.chG.next();
+        double k = reso * 3.9, pre = 1 + drive * 5, comp = (1 + k * .45) / std::sqrt(pre);
+        y.lfo += .21 / sr; if (y.lfo >= 1) y.lfo -= 1; y.vibPh += 5.6 / sr; if (y.vibPh >= 1) y.vibPh -= 1;
+        static const double SUP[7] = {0, -1, 1, -.62, .62, -.3, .3};
+        if ((y.rc++ & 31) == 0) { y.vibR = y.lead ? hzc(fsin(y.vibPh) * mov * 40) : 1;
+            if (std::fabs(det - y.ratDet) > .01) { y.ratDet = det; for (int i = 0; i < 7; i++) y.rat[i] = hzc(SUP[i] * det); y.rat[7] = hzc(-det * .3); } }
+        double vib = y.vibR, fmov = y.lead ? 1 : 1 + mov * .5 * fsin(y.lfo);
+        double mix = 0; bool any = false;
+        for (auto& v : y.v) {
+            if (!v.on) continue; if (t > v.stop) { v.on = false; continue; } if (t < v.start) continue; any = true;
+            double f = v.freq.at(t) * vib, a = v.amp.at(t), fc = v.cut.at(t) * fmov, x = 0;
+            if (a < 2e-5 && t > v.start + y.att + .1 && v.amp.ev.empty()) { v.on = false; continue; }   // fully faded: free the voice early
+            switch (y.model) {
+            case 0: for (int i = 0; i < 7; i++) { double dt = f * y.rat[i] / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; x += (2 * p - 1 - blepS(p, dt)) * (i ? .55 : 1); } x *= .28; break;
+            case 1: for (int i = 0; i < 2; i++) { double dt = f * (i ? y.rat[2] : y.rat[7]) / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; x += (2 * p - 1 - blepS(p, dt)) * .5; }
+                    { double dt = f * .5 / sr, p = v.ph[2] + dt; if (p >= 1) p -= 1; v.ph[2] = p; double q2 = p - .5; if (q2 < 0) q2 += 1; x += ((p < .5 ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * shape * .45; } x *= .6; break;
+            case 2: { v.ph[6] += (.6 + mov * 3) / sr; if (v.ph[6] >= 1) v.ph[6] -= 1;
+                    for (int i = 0; i < 2; i++) { double w = .5 + (.2 + shape * .25) * fsin(v.ph[6] + i * .37), dt = f * y.rat[i ? 2 : 1] / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; double q2 = p - w; if (q2 < 0) q2 += 1; x += ((p < w ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * .45; } break; }
+            case 3: { const double w[2] = {.25, .5}; for (int i = 0; i < 2; i++) { double dt = f * (i ? 2 * y.rat[2] : 1) / sr, p = v.ph[i] + dt; if (p >= 1) p -= 1; v.ph[i] = p; double q2 = p - w[i]; if (q2 < 0) q2 += 1; x += ((p < w[i] ? 1 : -1) + blepS(p, dt) - blepS(q2, dt)) * (i ? .25 : .55); }
+                    int ds = 1 + (int)(crush * 6); if (++v.hc >= ds) { v.hc = 0; double qq = std::exp2(12 - crush * 8); v.hold = std::round(x * qq) / qq; } x = v.hold; break; }
+            default: { double r2 = y.srat * (1 + shape * (1 - std::min(1.0, (t - v.start) * 3))), dt = f / sr, p = v.ph[0] + dt; bool wr = p >= 1; if (wr) p -= 1; v.ph[0] = p;
+                    double ps = v.sp + dt * r2; if (wr) ps = p * r2; ps -= std::floor(ps); v.sp = ps; x = (2 * ps - 1) * .55;
+                    double dt2 = f * y.rat[2] / sr, p2 = v.ph[1] + dt2; if (p2 >= 1) p2 -= 1; v.ph[1] = p2; x += (2 * p2 - 1 - blepS(p2, dt2)) * .35; }
+            }
+            if ((v.cc++ & 7) == 0) { double g = std::tan(PI * std::min(fc, sr * .42) / sr); v.G = g / (1 + g); }
+            double u = ftanh(x * pre - k * v.y); for (int j = 0; j < 4; j++) { double vv = (u - v.s[j]) * v.G, yy = vv + v.s[j]; v.s[j] = yy + vv; u = yy; } v.y = u;
+            mix += u * comp * a;
+        }
+        if (!any && std::fabs(mix) < 1e-12) { y.ch[0].push(0); y.ch[1].push(0); oL = oR = 0; return; }
+        double x = y.hp2.run(y.hp1.run(mix)) * y.duck.at(t) * vol;
+        y.chPh += .45 / sr; if (y.chPh >= 1) y.chPh -= 1; double sn = fsin(y.chPh);
+        y.ch[0].push(x); y.ch[1].push(x); double c0 = y.ch[0].read((.012 + .003 * sn) * sr), c1 = y.ch[1].read((.018 - .004 * sn) * sr);
+        oL = x * (1 - chg * .3) + c0 * chg; oR = x * (1 - chg * .3) + c1 * chg; synRev += x * rv; synDly += x * dv;
+    }
+    double synRev = 0, synDly = 0;
 
     // ---------------- stabs ----------------
     void stab(double t, double vel, int pc, int q) {
@@ -358,6 +469,8 @@ struct Engine::Impl {
             if (s0["lb"]["pat"].s("A") == "A") lnote(2, tt, f * std::pow(2, s0["lb"]["oct"].n(0)), len, slide, vel, acc);
             bEnd = tt + len;
         }
+        padStep(s, bar, t, ci, (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q, bpc);
+        leadStep(s, std::max(now(), t), (((int)s0["key"].n(9) + off0) % 12 + 12) % 12, q);
         { const J& T = s0["st"]; bool ton = T["on"].isNull() ? true : T["on"].n(1) != 0;
           if (ton && !M["st"].n(0)) { std::string pn = s0["stpat"].s("off"); int val = 0;
             if (pn == "acc") val = (BP["ac"][s].n(0) != 0 && !BP["notes"][s].s().empty()) ? 2 : 0; else val = (int)s0["sp"][s].n(0);
@@ -365,7 +478,7 @@ struct Engine::Impl {
         chord = ci;
     }
     int chord = 0;
-    void killAll(double t) { for (auto& l : L) { l.env.cancel(t); l.env.target(0, t, .03, now()); } for (auto& s : stabs) { s.amp.cancel(t); s.amp.target(0, t, .02, now()); } }
+    void killAll(double t) { for (auto& l : L) { l.env.cancel(t); l.env.target(0, t, .03, now()); } for (auto& s : stabs) { s.amp.cancel(t); s.amp.target(0, t, .02, now()); } for (Synth* y : {&PD, &LD}) for (auto& v : y->v) { v.amp.cancel(t); v.amp.target(0, t, .05, now()); } padChord = -1; }
 
     // ---------------- per-sample processing ----------------
     inline double voiceSample(Voice& v, double t) {
@@ -473,6 +586,8 @@ struct Engine::Impl {
                 x = SB.hp2.run(SB.hp1.run(x)) * dk * vol; SB.haas.push(x); double h = SB.haas.readI((int)(.009 * sr)) * w * .5;
                 sl = x + h; sr2 = x - h; rev += x * rv; dly += x * dv;
               } else SB.haas.push(0); }
+            // pad and lead
+            double pl, pr, ll, lr; synRev = synDly = 0; synSample(PD, t, pl, pr); synSample(LD, t, ll, lr); rev += synRev; dly += synDly; sl += pl + ll; sr2 += pr + lr;
             // fx
             double rl = 0, rr = 0; if (std::fabs(rev) > 1e-7) revIdle = 0; else revIdle++; if (revIdle < (long)(sr * 4)) reverb(rev, rl, rr);
             double dout = 0; if (std::fabs(dly) > 1e-7) dlIdle = 0; else dlIdle++;
@@ -513,7 +628,7 @@ void Engine::render(float* L, float* R, int n) {
         if (old) { bool parked = false; for (auto& r : retired) { State* expect = nullptr; if (r.compare_exchange_strong(expect, old)) { parked = true; break; } } if (!parked) delete old; }
     }
     int r = playReq.exchange(0);
-    if (r == 1 && p->S) { p->playing = true; p->step = 0; p->bEnd = 0; p->nextT = p->now() + .06; playingFlag.store(1); }
+    if (r == 1 && p->S) { p->playing = true; p->step = 0; p->bEnd = 0; p->padChord = -1; p->nextT = p->now() + .06; playingFlag.store(1); }
     if (r == 2) { p->playing = false; p->killAll(p->now()); playingFlag.store(0); }
     p->render(L, R, n, this);
 }
