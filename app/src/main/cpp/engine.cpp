@@ -18,9 +18,18 @@ static inline void denormalsOff() {
 }
 
 namespace hex {
+#ifdef HEX_METER
+struct Meter { double pk = 0, ss = 0; long n = 0; void add(double x) { double a = std::fabs(x); if (a > pk) pk = a; ss += x * x; n++; } };
+Meter MET[20]; const char* METN[20] = {"kick","bass_postchar","clap","hat","drumbus_preclip","drumbus_out","bass_sum","bass_postcomp","bass_postclip","bass_out","stabs","pad","lead","master_in","m_postglue","m_postclip","m_postlim","out_clamped","rev","dly"};
+#define MT(i, x) MET[i].add(x)
+#else
+#define MT(i, x)
+#endif
 
 static inline double mtof(double m) { return 440 * std::pow(2, (m - 69) / 12); }
 static inline double hzc(double c) { return std::exp2(c * (1.0 / 1200)); }
+// gain staging: how hard each bus hits its clipper, and the master's headroom before glue, clip and limiter
+static const double BTRIM = .6, DTRIM = .75, MTRIM = .26, CTRIM = .35, BOUT = .55;
 static inline double orD(double v, double d) { return v != 0 ? v : d; }   // JS `x || d`
 
 // ---------------------------------------------------------------- drum voices
@@ -96,11 +105,11 @@ struct Engine::Impl {
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
     struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; } MS;
-    double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
+    int rootPc = 9; double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
 
     explicit Impl(double rate) : sr(rate) {
         PD.init(sr, false); LD.init(sr, true);
-        stabs.resize(12); for (auto& s : stabs) { s.amp.sr = s.cut.sr = sr; } SB.duck.sr = sr; SB.hp1.init(BQ::HP, 150, .541, 0, sr); SB.hp2.init(BQ::HP, 150, 1.307, 0, sr);
+        stabs.resize(12); for (auto& s : stabs) { s.amp.sr = s.cut.sr = sr; } SB.duck.sr = sr; SB.hp1.init(BQ::HP, 220, .541, 0, sr); SB.hp2.init(BQ::HP, 220, 1.307, 0, sr);
         SB.vol.init(0, sr); SB.rev.init(0, sr); SB.dly.init(0, sr); SB.width.init(.5, sr); SB.haas.init((int)(sr * .02)); SB.sh.set(SH_TANH, 0);
         k2sh.set(SH_CLIP, .8); act.reserve(80); vs.resize(72); for (auto& v : vs) v.setRate(sr);
         BB.sc.sr = BB.subSc.sr = sr;
@@ -171,7 +180,7 @@ struct Engine::Impl {
         { const J& F = s0["fx"]; std::string rt = F["rtype"].s("dark"); int ty = rt == "plate" ? 1 : rt == "hall" ? 2 : rt == "space" ? 3 : 0; double sz = F["rsize"].n(2);
           if (ty != RV.type || std::fabs(sz - RV.size) > .01) setReverb(ty, sz); for (auto& t : RV.tone) t.setIf(F["rtone"].n(6000), 1, 0);
           DL.time.tgt = F["dtime"].n(2) * sd; DL.fb.tgt = F["dfb"].n(0); DL.tone.setIf(F["dtone"].n(3000), 1, 0); }
-        { const J& M = s0["m"]; for (auto& b : MS.low) b.setIf(80, 1, M["low"].n(0) * 6); double gl = M["glue"].n(0); MS.glue.set(-3 - gl * 18, 30, 1.5 + gl * 2.5, .01, .2); MS.mk.tgt = 1 + gl * .35;
+        { const J& M = s0["m"]; for (auto& b : MS.low) b.setIf(80, 1, M["low"].n(0) * 6); double gl = M["glue"].n(0); MS.glue.set(-3 - gl * 18, 30, 1.5 + gl * 2.5, .01, .2); MS.mk.tgt = 1 + gl * .15;
           setClip(MS.clip, M["clip"].n(0)); std::string c = M["char"].s("clean"); double a = M["charamt"].isNull() ? .3 : M["charamt"].n(.3);
           if (c == "tape") MS.chSat.set(SH_TUBE, .2 + a * .4); else if (c == "clip") MS.chSat.set(SH_CLIP, a); else MS.chSat.set(SH_LIN, 0);
           MS.chPost.tgt = c == "clean" ? 1 : c == "clip" ? 1 / (1 + a * .4) : 1 / (1 + a * .3); for (auto& b : MS.bump) b.setIf(80, 1, c == "tape" ? 1 + a * 2 : 0); MS.wowG.tgt = c == "tape" ? a * .0004 : 0;
@@ -212,7 +221,7 @@ struct Engine::Impl {
         if (drop) { v->freqAuto = true; v->freq.set(f * (1 + drop), t, now()); v->freq.exp(f * (1 - drop * .5), t + tau * 3, now()); }
     }
     void kick(double t, double vel) {
-        const J& K = (*S)["k"]; double tune = K["tune"].n(55); if (K["snap"].n(0)) tune = snapTune(tune); double f = tune * hzc(hp), v = vel * .6;
+        const J& K = (*S)["k"]; double tune = K["tune"].n(55); int sn = (int)K["snap"].n(2); if (sn == 2) tune = rootTune(tune); else if (sn) tune = snapTune(tune); double f = tune * hzc(hp), v = vel * .6;
         if (K["model"].s("sine") == "808") {
             ping(t, f, K["sdec"].n(.6) / 3, v * K["sub"].n(1), 0, .04);
             double acc = K["acc"].n(0); if (acc > 0) { Voice* b = alloc(); b->kind = Voice::BURST; b->start = t; b->stop = t + 1 / (2 * f); b->f0 = 2 * f; b->amp = v * acc; }
@@ -230,6 +239,9 @@ struct Engine::Impl {
             o->gain.set(v * k2, t, now()); o->gain.target(0, t + .004, .03, now()); }
         duck(t);
     }
+    // the 808 tail rings for a long time under the bass, so it plays the current chord's root (the same note as the bass),
+    // the nearest one to the set tuning; a kick a tone away from the bass beats against it
+    double rootTune(double f) { double best = f, bd = 1e9; for (int m = 21; m < 50; m++) { if (m % 12 != rootPc) continue; double fr = mtof(m), d = std::fabs(std::log(fr / f)); if (d < bd) { bd = d; best = fr; } } return best; }
     double snapTune(double f) {
         int key = (int)(*S)["key"].n(9); const int sc[7] = {0, 2, 3, 5, 7, 8, 10}; double best = f, bd = 1e9;
         for (int m = 24; m < 48; m++) { bool in = false; for (int x : sc) if ((key + x) % 12 == m % 12) in = true; if (!in) continue; double fr = mtof(m), d = std::fabs(std::log(fr / f)); if (d < bd) { bd = d; best = fr; } }
@@ -277,7 +289,7 @@ struct Engine::Impl {
         y.det.tgt = P["det"].n(12); y.shape.tgt = P["shape"].n(.5); y.mov.tgt = P["mov"].n(.2); y.crush.tgt = P["crush"].n(0);
         y.cutBase = P["cut"].n(2000); y.envAmt = P["env"].n(.3); y.att = std::max(.001, P["att"].n(.01)); y.dec = std::max(.01, P["dec"].n(.3)); y.sus = P["sus"].isNull() ? .8 : P["sus"].n(.8);
         y.rel = std::max(.01, P["rel"].n(.3)); y.glide = P["glide"].n(0); y.srat = P["srat"].n(2);
-        double hp = P["hp"].n(120); y.hp1.setIf(hp, .541, 0); y.hp2.setIf(hp, 1.307, 0);
+        double hp = P["hp"].n(120); if (!y.lead) hp = std::max(hp, 220.0); y.hp1.setIf(hp, .541, 0); y.hp2.setIf(hp, 1.307, 0);
     }
     void synNote(Synth& y, SynVoice& v, double t, double f, double len, double vel, bool legato) {
         double nw = now(); bool was = v.on && t < v.stop;
@@ -445,7 +457,7 @@ struct Engine::Impl {
     void schedStep(long long stepN, double t) {
         const J& s0 = *S; int s = (int)(stepN % 16); curStep = s; long long bar = stepN / 16;
         const J& prog = s0["prog"]; size_t np = std::max<size_t>(1, prog.arr.size()); int bpc = std::max(1, (int)s0["bpc"].n(1));
-        int ci = (int)((bar / bpc) % (long long)np); int off0 = (int)prog[ci][0].n(0), q = (int)prog[ci][1].n(0);
+        int ci = (int)((bar / bpc) % (long long)np); int off0 = (int)prog[ci][0].n(0), q = (int)prog[ci][1].n(0); rootPc = (((int)s0["key"].n(9) + off0) % 12 + 12) % 12;
         const J& M = s0["mute"]; if (stepN % 2) t += s0["swing"].n(0) * sd * .66;
         const J& P = s0["dp"];
         if (!P.isNull()) {
@@ -560,25 +572,25 @@ struct Engine::Impl {
             for (size_t a = 0; a < act.size();) { Voice& v = vs[act[a]]; if (v.kind == Voice::NONE || t > v.stop) { v.kind = Voice::NONE; act[a] = act.back(); act.pop_back(); continue; } str[v.dest].in += voiceSample(v, t); a++; }
             double db = 0, rev = 0, dly = 0, ny = 0;
             for (auto& s : str) { double x = runPar(s.par, s.in); x = runClip(s.clip, x); if (s.lo.g != 0) x = s.lo.run(x); if (s.mi.g != 0) x = s.mi.run(x); if (s.hi.g != 0) x = s.hi.run(x);
-                x *= s.vol.next(); db += x; double r = s.rev.next(), d = s.dly.next(), y = s.ny.next(); if (r > 1e-5) rev += x * r; if (d > 1e-5) dly += x * d; if (y > 1e-5) ny += x * y; }
+                x *= s.vol.next(); if (&s == &str[0]) MT(0, x); db += x; double r = s.rev.next(), d = s.dly.next(), y = s.ny.next(); if (r > 1e-5) rev += x * r; if (d > 1e-5) dly += x * d; if (y > 1e-5) ny += x * y; }
             // drum bus
             { double mix = DB.crMix.next(); double x = db;
               if (mix > .001) { if (++DB.crP >= DB.down) { DB.crP = 0; double q = std::exp2(DB.bits - 1); DB.crH = std::round(x * q) / q; } x = x * (1 - mix * .85) + DB.crH * mix; }
               x = DB.mlp.run(x); x = runPar(DB.par, x); x = DB.glue.run1(x) * DB.mk.next();
-              double nyx = DB.nyC.run1(ny) * 2.2; x = runClip(DB.clip, x + nyx); db = x * DB.vol.next(); }
+              double nyx = DB.nyC.run1(ny) * 2.2; MT(4, x + nyx); x = runClip(DB.clip, (x + nyx) * DTRIM) / DTRIM; db = x * DB.vol.next(); MT(5, db); }
             // bass layers → bass bus
             double bl = 0, br = 0, sc = BB.sc.at(t), ssc = BB.subSc.at(t);
             for (int k = 0; k < 3; k++) { Layer& ly = L[k]; if (ly.vol.tgt == 0 && ly.vol.v < 1e-6) continue; double a, b; layerSample(ly, t, a, b); if (k == 0) { a *= ssc; b *= ssc; } bl += a; br += b; }
-            bl *= sc; br *= sc;
-            { BB.comp.run(bl, br); double g = BB.mk.next(); bl *= g; br *= g;
-              double cp = BB.clip.post.next(); bl = BB.clip.sh.run(bl * .5) * cp; br = BB.clip.sh.run(br * .5) * cp;
-              double chp = BB.chPost.next(); bl = BB.chSat.run(bl) * chp; br = BB.chSat.run(br) * chp;
+            bl *= sc * BTRIM; br *= sc * BTRIM; MT(6, bl);
+            { BB.comp.run(bl, br); double g = BB.mk.next(); bl *= g; br *= g; MT(7, bl);
+              double cp = BB.clip.post.next(); bl = BB.clip.sh.run(bl * .5) * cp / BTRIM; br = BB.clip.sh.run(br * .5) * cp / BTRIM; MT(8, bl);
+              double chp = BB.chPost.next(); bl = BB.chSat.run(bl * CTRIM) * chp * (BOUT / CTRIM); br = BB.chSat.run(br * CTRIM) * chp * (BOUT / CTRIM); MT(1, bl);
               if (BB.bump[0].g != 0) { bl = BB.bump[0].run(bl); br = BB.bump[1].run(br); }
               double wg = BB.wowG.next(); BB.wowPh += .55 / sr; if (BB.wowPh >= 1) BB.wowPh -= 1; double wd = (.004 + wg * fsin(BB.wowPh)) * sr;
               BB.wow[0].push(bl); BB.wow[1].push(br); if (wg > 1e-7) { bl = BB.wow[0].read(wd); br = BB.wow[1].read(wd); } else { int di = (int)(.004 * sr); bl = BB.wow[0].readI(di); br = BB.wow[1].readI(di); }
               bl = BB.space[0].run(BB.lp2[0].run(BB.lp1[0].run(bl))); br = BB.space[1].run(BB.lp2[1].run(BB.lp1[1].run(br)));
               double v = BB.vol.next(); bl *= v; br *= v;
-              double mid = (bl + br) * .5, side = BB.msHp2.run(BB.msHp1.run((bl - br) * .5)); bl = mid + side; br = mid - side; }
+              double mid = (bl + br) * .5, side = BB.msHp2.run(BB.msHp1.run((bl - br) * .5)); bl = mid + side; br = mid - side; MT(9, bl); }
             // stabs
             double sl = 0, sr2 = 0;
             { double x = 0; bool any = false; for (auto& s : stabs) { if (!s.on) continue; if (t > s.stop) { s.on = false; continue; } any = true; x += stabSample(s, t); }
@@ -587,24 +599,27 @@ struct Engine::Impl {
                 if (SB.crush > .01) { if (++SB.crP >= 1 + SB.crush * 2) { SB.crP = 0; double q = std::exp2(SB.bits - 1); SB.crH = std::round(x * q) / q; } x = SB.crH; }
                 if (SB.drv > .01) x = SB.sh.run(x * (1 + SB.drv * 2)) / (1 + SB.drv * .6);
                 x = SB.hp2.run(SB.hp1.run(x)) * dk * vol; SB.haas.push(x); double h = SB.haas.readI((int)(.009 * sr)) * w * .5;
-                sl = x + h; sr2 = x - h; rev += x * rv; dly += x * dv;
+                sl = x + h; sr2 = x - h; MT(10, x); rev += x * rv; dly += x * dv;
               } else SB.haas.push(0); }
             // pad and lead
-            double pl, pr, ll, lr; synRev = synDly = 0; synSample(PD, t, pl, pr); synSample(LD, t, ll, lr); rev += synRev; dly += synDly; sl += pl + ll; sr2 += pr + lr;
+            double pl, pr, ll, lr; synRev = synDly = 0; synSample(PD, t, pl, pr); synSample(LD, t, ll, lr); MT(11, pl); MT(12, ll); rev += synRev; dly += synDly; sl += pl + ll; sr2 += pr + lr;
             // fx
             double rl = 0, rr = 0; if (std::fabs(rev) > 1e-7) revIdle = 0; else revIdle++; if (revIdle < (long)(sr * 4)) reverb(rev, rl, rr);
             double dout = 0; if (std::fabs(dly) > 1e-7) dlIdle = 0; else dlIdle++;
             if (dlIdle < (long)(sr * 6)) { double dt = DL.time.next(); double de = DL.d.read(dt * sr - 1); double dto = DL.tone.run(de); DL.d.push(dly + DL.sh.run(dto) * DL.fb.next()); dout = dto * .7; }
             // master
-            double ml = (db + bl + rl + dout + sl) * .5, mr = (db + br + rr + dout + sr2) * .5;
+            MT(18, rl); MT(19, dout); double ml = (db + bl + rl + dout + sl) * MTRIM, mr = (db + br + rr + dout + sr2) * MTRIM; MT(13, ml);
             ml = MS.hp2[0].run(MS.hp1[0].run(ml)); mr = MS.hp2[1].run(MS.hp1[1].run(mr)); if (MS.low[0].g != 0) { ml = MS.low[0].run(ml); mr = MS.low[1].run(mr); }
-            MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g;
-            double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp;
-            double chp = MS.chPost.next(); ml = MS.chSat.run(ml) * chp; mr = MS.chSat.run(mr) * chp;
+            MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g; MT(14, ml);
+            double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp; MT(15, ml);
+            double chp = MS.chPost.next(); ml = MS.chSat.run(ml * CTRIM) * chp / CTRIM; mr = MS.chSat.run(mr * CTRIM) * chp / CTRIM;
             if (MS.bump[0].g != 0) { ml = MS.bump[0].run(ml); mr = MS.bump[1].run(mr); }
             { double wg = MS.wowG.next(); MS.wowPh += .5 / sr; if (MS.wowPh >= 1) MS.wowPh -= 1; MS.wow[0].push(ml); MS.wow[1].push(mr); if (wg > 1e-7) { double wd = (.004 + wg * fsin(MS.wowPh)) * sr; ml = MS.wow[0].read(wd); mr = MS.wow[1].read(wd); } else { int di = (int)(.004 * sr); ml = MS.wow[0].readI(di); mr = MS.wow[1].readI(di); } }
             MS.lim.run(ml, mr); double o = MS.out.next();
-            ml *= o; mr *= o;
+            ml *= o; mr *= o; MT(16, ml);
+#ifdef HEX_METER
+            if (std::fabs(ml) > 1) MET[17].n++;
+#endif
             outL[i] = (float)std::max(-1.0, std::min(1.0, ml)); outR[i] = (float)std::max(-1.0, std::min(1.0, mr));
             n++;
         }
