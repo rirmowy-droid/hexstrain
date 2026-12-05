@@ -105,6 +105,16 @@ struct Engine::Impl {
     struct { Delay pre; Delay ap[4]; int apL[4]; Delay line[8]; int len[8]; double lpS[8] = {0}, damp = .3, g[8], inLp = 0, inA = .5, preD = 0; BQ tone[2]; Delay haas[2]; double in = 0; int type = 0; double size = 2; } RV;
     struct { Delay d; Smooth time, fb; BQ tone; Shaper sh; double in = 0, out = 0; } DL;
     struct { BQ hp1[2], hp2[2], low[2]; Comp glue; Smooth mk; Clip clip; Shaper chSat; Smooth chPost; BQ bump[2]; Delay wow[2]; double wowPh = 0; Smooth wowG; Comp lim; Smooth out; BQ sideHp[2], gritBp[2], hissHp[2]; Smooth width, grit; double gEnv = 0; } MS;
+    // ---------------- CRIM3S master: the whole mix split in three bands and dirtied in each its own way ----------------
+    // low: mono, lightly saturated (the sub must stay solid); mid: driven hard, the distortion's level follows the
+    // music so it stays alive; high: bit-crushed and down-sampled; then darkness (low-pass), gated reverb, pumping on
+    // the kick, a hard clip and the limiter. Four macros (dirt, dark, space, pump) drive the detail settings.
+    struct {
+        bool on = false; Smooth dirt, dark, space, pump; BQ lo1[2], lo2[2], hi1[2], hi2[2], dk1[2], dk2[2], kLp;
+        int mtype = 0; double mmix = .8, lsat = .3, hlvl = 1, bits = 9, rate = 3, ghold = .18, gfloor = .12, prel = .18;
+        double mEnv[2] = {0, 0}, crP[2] = {0, 0}, crH[2] = {0, 0}, fEnv = 0, sEnv = 0, hold = 0, gate = 0, kEnv = 0, kPk = 1e-4;
+        double lastDark = -1;
+    } CM;
     int rootPc = 9; double sd = .125; Shaper k2sh; long revIdle = 1 << 30, dlIdle = 1 << 30;
 
     explicit Impl(double rate) : sr(rate) {
@@ -130,6 +140,8 @@ struct Engine::Impl {
         DL.d.init((int)(sr * 3.1)); DL.time.init(.25, sr); DL.fb.init(0, sr); DL.tone.init(BQ::LP, 3000, 1, 0, sr); DL.sh.set(SH_TANH, .25);
         for (int c = 0; c < 2; c++) { MS.hp1[c].init(BQ::HP, 30, .541, 0, sr); MS.hp2[c].init(BQ::HP, 30, 1.307, 0, sr); MS.low[c].init(BQ::LS, 80, 1, 0, sr); MS.bump[c].init(BQ::PK, 80, 1, 0, sr); MS.wow[c].init((int)(sr * .05)); }
         MS.glue.init(sr); MS.mk.init(1, sr); initClip(MS.clip); MS.chPost.init(1, sr); MS.wowG.init(0, sr); MS.lim.init(sr); MS.lim.set(-1, 0, 20, .001, .06); MS.out.init(1, sr);
+        CM.dirt.init(.6, sr); CM.dark.init(.3, sr); CM.space.init(.5, sr); CM.pump.init(.4, sr); CM.kLp.init(BQ::LP, 150, .7, 0, sr);
+        for (int c = 0; c < 2; c++) { CM.lo1[c].init(BQ::LP, 120, .7071, 0, sr); CM.lo2[c].init(BQ::LP, 120, .7071, 0, sr); CM.hi1[c].init(BQ::HP, 3000, .7071, 0, sr); CM.hi2[c].init(BQ::HP, 3000, .7071, 0, sr); CM.dk1[c].init(BQ::LP, 18000, .541, 0, sr); CM.dk2[c].init(BQ::LP, 18000, 1.307, 0, sr); }
         MS.sideHp[0].init(BQ::HP, 250, .541, 0, sr); MS.sideHp[1].init(BQ::HP, 250, 1.307, 0, sr); MS.gritBp[0].init(BQ::HP, 600, .7, 0, sr); MS.gritBp[1].init(BQ::LP, 4000, .7, 0, sr);
         MS.hissHp[0].init(BQ::HP, 3500, .7, 0, sr); MS.hissHp[1].init(BQ::HP, 3500, .7, 0, sr); MS.width.init(0, sr); MS.grit.init(0, sr);
     }
@@ -186,7 +198,13 @@ struct Engine::Impl {
           setClip(MS.clip, M["clip"].n(0)); std::string c = M["char"].s("clean"); double a = M["charamt"].isNull() ? .3 : M["charamt"].n(.3);
           if (c == "tape") MS.chSat.set(SH_TUBE, .2 + a * .4); else if (c == "clip") MS.chSat.set(SH_CLIP, a); else MS.chSat.set(SH_LIN, 0);
           MS.chPost.tgt = c == "clean" ? 1 : c == "clip" ? 1 / (1 + a * .4) : 1 / (1 + a * .3); for (auto& b : MS.bump) b.setIf(80, 1, c == "tape" ? 1 + a * 2 : 0); MS.wowG.tgt = c == "tape" ? a * .0004 : 0;
-          MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); MS.width.tgt = M["width"].n(0); MS.grit.tgt = M["grit"].n(0); }
+          MS.lim.set(M["ceil"].n(-.3) - 1, 0, 20, .001, .06); MS.out.tgt = M["vol"].n(1); MS.width.tgt = M["width"].n(0); MS.grit.tgt = M["grit"].n(0);
+          CM.on = M["eng"].s("std") == "crim"; const J& C = s0["cm"];
+          CM.dirt.tgt = C["dirt"].n(.6); CM.dark.tgt = C["dark"].n(.3); CM.space.tgt = C["space"].n(.5); CM.pump.tgt = C["pump"].n(.4);
+          std::string mt = C["mtype"].s("fuzz"); CM.mtype = mt == "tube" ? 1 : mt == "fold" ? 2 : 0; CM.mmix = C["mmix"].n(.8); CM.lsat = C["lsat"].n(.3);
+          CM.hlvl = flin(C["hlvl"].n(0)); CM.bits = C["bits"].n(9); CM.rate = std::max(1.0, C["rate"].n(3)); CM.ghold = C["ghold"].n(.18); CM.gfloor = C["gfloor"].n(.12); CM.prel = C["prel"].n(.18);
+          double xl = C["xlo"].n(120), xh = C["xhi"].n(3000);
+          for (int c = 0; c < 2; c++) { CM.lo1[c].setIf(xl, .7071, 0); CM.lo2[c].setIf(xl, .7071, 0); CM.hi1[c].setIf(xh, .7071, 0); CM.hi2[c].setIf(xh, .7071, 0); } }
         applyLayers();
         { const J& T = s0["st"]; SB.vol.tgt = T["on"].isNull() || T["on"].n(1) ? T["vol"].n(.6) : 0; SB.rev.tgt = T["rev"].n(.3); SB.dly.tgt = T["dly"].n(0); SB.width.tgt = T["width"].n(.5);
           SB.chG.tgt = T["ch"].n(0); SB.drv = T["drive"].n(.2); SB.sh.set(SH_TANH, SB.drv); SB.crush = T["crush"].n(0); SB.bits = 16 - SB.crush * 11; }
@@ -590,6 +608,36 @@ struct Engine::Impl {
         }
         outL = oL * vol; outR = oR * vol; return 0;
     }
+    inline double midDist(double x, double g) {
+        double y = x * g;
+        switch (CM.mtype) {
+            case 1: return y > 0 ? ftanh(y) : ftanh(y * .6) * .9;           // tube: soft, warm, asymmetric
+            case 2: return fsin(y * .15);                                    // fold: the wave folds back on itself, metallic
+            default: { double z = y + .2; return z > 1 ? 1 : z < -.6 ? -.6 : z; }   // fuzz: hard and lopsided
+        }
+    }
+    void crimMaster(double& ml, double& mr) {
+        double dirt = CM.dirt.next(), dark = CM.dark.next();
+        if ((int)(dark * 200) != (int)(CM.lastDark * 200)) { CM.lastDark = dark; double fc = 18000 * std::exp2(-dark * 3.3); for (int c = 0; c < 2; c++) { CM.dk1[c].setIf(fc, .541, 0); CM.dk2[c].setIf(fc, 1.307, 0); } }
+        double lo[2], x[2] = {ml, mr}, out[2];
+        double g = 1 + dirt * 24, wet = CM.mmix * (.2 + .8 * dirt), bits = std::max(4.0, CM.bits + (1 - dirt) * 7), q = std::exp2(bits - 1);
+        int div = (int)std::round(CM.rate * (1 + dark * 1.5)); double crW = dirt * .8;
+        for (int c = 0; c < 2; c++) {
+            double l = CM.lo2[c].run(CM.lo1[c].run(x[c])), h = CM.hi2[c].run(CM.hi1[c].run(x[c])), m = x[c] - l - h;
+            double ls = 1 + CM.lsat * 2; lo[c] = ftanh(l * ls) / ls * (1 + CM.lsat * .6);
+            double a = std::fabs(m); CM.mEnv[c] += (a - CM.mEnv[c]) * (a > CM.mEnv[c] ? .01 : .0008);
+            double d = midDist(m / (CM.mEnv[c] * 3 + 1e-4), g) * CM.mEnv[c] * 1.4; m = m * (1 - wet) + d * wet;
+            // high band: sample-and-hold at a lower rate, and fewer bits
+            if (++CM.crP[c] >= div) { CM.crP[c] = 0; CM.crH[c] = std::round(h * q) / q; }
+            h = (h * (1 - crW) + CM.crH[c] * crW) * CM.hlvl;
+            out[c] = CM.dk2[c].run(CM.dk1[c].run(m + h));
+        }
+        double lm = (lo[0] + lo[1]) * .5;   // the low end in mono
+        ml = lm + out[0]; mr = lm + out[1]; MT(14, ml);
+        // the ugly glue: a hard clip whose drive grows with dirt (the limiter then only catches what is left)
+        double cg = (1 + dirt * 1.5) * .8, mk = (1 + dirt * .4) / cg;
+        ml = std::max(-1.0, std::min(1.0, ml * cg)) * mk; mr = std::max(-1.0, std::min(1.0, mr * cg)) * mk; MT(15, ml);
+    }
     inline void reverb(double in, double& oL, double& oR) {
         RV.pre.push(in); double x = RV.preD > 0 ? RV.pre.readI((int)RV.preD) : in;
         RV.inLp += (x - RV.inLp) * RV.inA; x = RV.inLp;
@@ -650,7 +698,20 @@ struct Engine::Impl {
             double dout = 0; if (std::fabs(dly) > 1e-7) dlIdle = 0; else dlIdle++;
             if (dlIdle < (long)(sr * 6)) { double dt = DL.time.next(); double de = DL.d.read(dt * sr - 1); double dto = DL.tone.run(de); DL.d.push(dly + DL.sh.run(dto) * DL.fb.next()); dout = dto * .7; }
             // master
-            MT(18, rl); MT(19, dout); double ml = (db + bl + rl + dout + sl) * MTRIM, mr = (db + br + rr + dout + sr2) * MTRIM; MT(13, ml);
+            MT(18, rl); MT(19, dout);
+            double duck = 1;
+            if (CM.on) {
+                // gated reverb: every drum hit opens the reverb, which is cut off after the hold time ("space" lengthens it)
+                double sp = CM.space.next(), a = std::fabs(db);
+                CM.fEnv += (a - CM.fEnv) * (a > CM.fEnv ? .2 : .0015); CM.sEnv = std::max(CM.fEnv, CM.sEnv * .99995);
+                if (CM.fEnv > CM.sEnv * .55 && CM.fEnv > 1e-3) CM.hold = CM.ghold * (.5 + sp);
+                CM.hold -= 1 / sr; double gt = CM.hold > 0 ? 1 : CM.gfloor; CM.gate += (gt - CM.gate) * (gt > CM.gate ? .05 : .0012);
+                double rg = CM.gate * (.6 + sp * 1.6); rl *= rg; rr *= rg;
+                // pumping: everything except the drums ducks on the kick
+                double pu = CM.pump.next(), k = std::fabs(CM.kLp.run(db)); CM.kEnv += (k - CM.kEnv) * (k > CM.kEnv ? .1 : 1 / (CM.prel * sr));
+                CM.kPk = std::max(CM.kEnv, CM.kPk * .99998); duck = 1 - pu * .75 * std::min(1.0, CM.kEnv / (CM.kPk + 1e-9));
+            }
+            double ml = (db + (bl + rl + dout + sl) * duck) * MTRIM, mr = (db + (br + rr + dout + sr2) * duck) * MTRIM; MT(13, ml);
             ml = MS.hp2[0].run(MS.hp1[0].run(ml)); mr = MS.hp2[1].run(MS.hp1[1].run(mr));
             // grit: the mids (600 Hz–4 kHz) hard-driven in parallel, plus hiss that follows the music's level, different
             // in each channel: the noisy, wide top the reference records have and clean synths lack
@@ -660,10 +721,11 @@ struct Engine::Impl {
                 ml += d + nL * h; mr += d + nR * h; } }
             // width: lift the side signal above 250 Hz (the low end stays mono)
             { double w = MS.width.next(); if (w > 1e-4) { double m = (ml + mr) * .5, s = (ml - mr) * .5; s += MS.sideHp[1].run(MS.sideHp[0].run(s)) * w; ml = m + s; mr = m - s; } } if (MS.low[0].g != 0) { ml = MS.low[0].run(ml); mr = MS.low[1].run(mr); }
+            if (CM.on) crimMaster(ml, mr); else {
             MS.glue.run(ml, mr); double g = MS.mk.next(); ml *= g; mr *= g; MT(14, ml);
             double cp = MS.clip.post.next(); ml = MS.clip.sh.run(ml * .5) * cp; mr = MS.clip.sh.run(mr * .5) * cp; MT(15, ml);
             double chp = MS.chPost.next(); ml = MS.chSat.run(ml * CTRIM) * chp / CTRIM; mr = MS.chSat.run(mr * CTRIM) * chp / CTRIM;
-            if (MS.bump[0].g != 0) { ml = MS.bump[0].run(ml); mr = MS.bump[1].run(mr); }
+            if (MS.bump[0].g != 0) { ml = MS.bump[0].run(ml); mr = MS.bump[1].run(mr); } }
             { double wg = MS.wowG.next(); MS.wowPh += .5 / sr; if (MS.wowPh >= 1) MS.wowPh -= 1; MS.wow[0].push(ml); MS.wow[1].push(mr); if (wg > 1e-7) { double wd = (.004 + wg * fsin(MS.wowPh)) * sr; ml = MS.wow[0].read(wd); mr = MS.wow[1].read(wd); } else { int di = (int)(.004 * sr); ml = MS.wow[0].readI(di); mr = MS.wow[1].readI(di); } }
             MS.lim.run(ml, mr); double o = MS.out.next();
             ml *= o; mr *= o; MT(16, ml);
